@@ -153,6 +153,7 @@ actor SyncRuntime {
     private var advancedLoadAttempted = false
     private var modelRetryAt: Date?
     private var modelRecovery: Task<Void, Error>?
+    private var modelPreparationDeferred = false
     private var manualModelRetryPending = false
     private var lastImageEligibility: Bool?
     private var changePending = false
@@ -399,7 +400,8 @@ actor SyncRuntime {
         if let graph = advancedGraph {
             // UI polling publishes aggregates at the profile cadence; transitions are also
             // published when an owned batch ends. No per-representation main-actor traffic.
-            let activity = eligibleForImageWork ? await graph.coordinator.activity(now: now()) : .idle
+            let producerActivity: IndexActivity = state.sources.contains(where: \.enabled) ? await graph.coordinator.activity(now: now()) : .idle
+            let activity: IndexActivity = !eligibleForWork && producerActivity != .idle && producerActivity != .maintaining ? .waiting : producerActivity
             if nextProgressAt == nil || now() >= nextProgressAt! || activity != publishedIndexActivity {
                 publishedProgress = await graph.coordinator.progress()
                 nextProgressAt = now().addingTimeInterval(graph.configuration.resources.progressPublishIntervalSeconds)
@@ -564,6 +566,7 @@ actor SyncRuntime {
             var failure: Error?
             do { try await recovery.value } catch { failure = error }
             modelRecovery = nil
+            modelPreparationDeferred = failure != nil
             refreshAuthorization()
             if let failure, !(failure is ModelExecutionUnavailable) && !(failure is CancellationError) {
                 advancedLoadFailed(failure); return
@@ -733,6 +736,7 @@ actor SyncRuntime {
         manualModelRetryPending = false
         modelRetryAt = now().addingTimeInterval(60)
         advancedLoadAttempted = true
+        state.snapshot.indexActivity = .queued
         state.snapshot.indexProgress = IndexProgress(state: .preparing, totalsKnown: false, totalAssets: 0,
             readyAssets: 0, totalRepresentations: 0, readyRepresentations: 0, excludedAssets: 0, issue: nil)
         let executor = self.executor, now = self.now
@@ -748,6 +752,7 @@ actor SyncRuntime {
 
     private func advancedLoadCancelled() async {
         loading = nil; advancedLoadAttempted = false
+        state.snapshot.indexActivity = .waiting
         state.message = nil; state.messageDetail = nil
         state.snapshot.indexProgress = IndexProgress(state: state.snapshot.isPaused ? .paused : .waiting,
             totalsKnown: false, totalAssets: 0, readyAssets: 0, totalRepresentations: 0,
@@ -758,6 +763,7 @@ actor SyncRuntime {
 
     private func advancedLoadFailed(_ error: Error) {
         loading = nil
+        state.snapshot.indexActivity = .waiting
         if error is ModelExecutionUnavailable {
             modelRetryAt = now().addingTimeInterval(60)
             state.message = nil; state.messageDetail = nil
@@ -1080,7 +1086,10 @@ actor SyncRuntime {
         // reopens never marks that durable queue complete; the next existing tick retries it.
         // Metadata-only drain passes do not schedule themselves again while waiting.
         if memoryChangeCanResume || changePending || pendingFullChangeSerial != nil || indexEventPending { await tick() }
-        else if pendingAdvancedScan && round == nil { await tick(includeAdvanced: false) }
+        // A source request remains pending through model backoff, but cannot wake
+        // its own unavailable prerequisite. The existing external tick/manual retry
+        // retries the model; independent Live Photo slices still advance normally.
+        else if pendingAdvancedScan && round == nil && !modelPreparationDeferred { await tick(includeAdvanced: false) }
     }
 }
 

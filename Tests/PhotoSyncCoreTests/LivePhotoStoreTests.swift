@@ -2,6 +2,59 @@ import XCTest
 @testable import PhotoSyncCore
 
 final class LivePhotoStoreTests: XCTestCase {
+    func testHistoryReceiptIsAtomicAndRejectsAStaleConsumerAfterReopen() async throws {
+        let f = try await inventoryFixture(count: 2)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let task = LivePhotoInventoryCoordinator(store: f.store, photos: f.photos, metadata: InventoryMetadata())
+        try await task.resumeInitialInventory()
+        for _ in 0..<2 { _ = try await task.processNextInventoryItem(now: Date()) }
+        try injectEngineSQL("CREATE TRIGGER reject_history BEFORE UPDATE ON live_photo_inventory_item WHEN NEW.asset_id='asset-1' BEGIN SELECT RAISE(ABORT,'injected record failure'); END;", at: f.db)
+        XCTAssertThrowsError(try f.store.consumeLivePhotoHistoryRecord(context: f.photos.context, expectedVersion: 0,
+            token: Data([2]), changed: ["asset-0", "asset-1"], deleted: []))
+        XCTAssertEqual(try f.store.livePhotoHistoryCursor(context: f.photos.context).version, 0)
+        let unchanged = try await task.summary(); XCTAssertEqual(unchanged.identified, 2)
+        try injectEngineSQL("DROP TRIGGER reject_history", at: f.db)
+        XCTAssertEqual(try f.store.consumeLivePhotoHistoryRecord(context: f.photos.context, expectedVersion: 0,
+            token: Data([2]), changed: ["asset-0"], deleted: ["asset-1"]), 1)
+        let reopened = try SyncStore(url: f.db)
+        XCTAssertEqual(try reopened.livePhotoHistoryCursor(context: f.photos.context).token, Data([2]))
+        XCTAssertThrowsError(try reopened.consumeLivePhotoHistoryRecord(context: f.photos.context, expectedVersion: 0,
+            token: Data([2]), changed: ["asset-0"], deleted: []))
+        XCTAssertEqual(try reopened.consumeLivePhotoHistoryRecord(context: f.photos.context, expectedVersion: 1,
+            token: Data([3]), changed: [], deleted: []), 2)
+        let retained = try await reopened.livePhotoInventorySummary(context: f.photos.context)
+        XCTAssertEqual(retained.processed, 1); XCTAssertEqual(retained.inventoried, 1)
+    }
+
+    func testLargeHistoryRecordCommitsWithinBoundedTime() async throws {
+        let f = try await inventoryFixture(count: 0)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let ids = (0..<10_001).map { "synthetic-\($0)" }
+        let started = ProcessInfo.processInfo.systemUptime
+        _ = try f.store.consumeLivePhotoHistoryRecord(context: f.photos.context, expectedVersion: 0,
+            token: Data([1]), changed: ids, deleted: [])
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        XCTAssertLessThan(elapsed, 5, "A 10k-ID record must not hold SQLite for an unbounded interval")
+        let summary = try await f.store.livePhotoInventorySummary(context: f.photos.context)
+        XCTAssertEqual(summary.pending, ids.count); XCTAssertEqual(summary.processed, 0)
+        print("live_photo_history_record items=10001 seconds=\(elapsed)")
+    }
+
+    func testDescriptorRefreshCannotClearANewerHistoryObligation() async throws {
+        let f = try await inventoryFixture(count: 1)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let item = livePhotoAsset(context: f.photos.context, id: "asset-0")
+        try await f.store.enqueueLivePhotoAssets(context: f.photos.context, assets: [item])
+        try f.store.recordLivePhotoChanges(context: f.photos.context, changed: [item.assetID], deleted: [], deferCompleted: true)
+        let requests = try await f.store.livePhotoAssetsNeedingDescriptor(context: f.photos.context, now: Date(), limit: 1)
+        try f.store.recordLivePhotoChanges(context: f.photos.context, changed: [item.assetID], deleted: [], deferCompleted: true)
+        do {
+            try await f.store.enqueueLivePhotoAssets(context: f.photos.context, assets: [item],
+                expectedGenerations: Dictionary(uniqueKeysWithValues: requests.map { ($0.assetID, $0.generation) }))
+            XCTFail("Metadata loaded before the later event must not clear its obligation")
+        } catch LivePhotoReadDeferred.resourceChanged { }
+        let unresolved = try await f.store.hasUnresolvedLivePhotoCandidates(context: f.photos.context); XCTAssertTrue(unresolved)
+    }
     func testNeutralCatalogProofCannotSuppressContentDeletionOrEarlierInvalidation() async throws {
         for scenario in ["neutral", "content", "unknown", "deleted", "earlier-change"] {
             let f = try await inventoryFixture(count: 1)
@@ -20,7 +73,7 @@ final class LivePhotoStoreTests: XCTestCase {
             let observation = try await f.store.livePhotoObservation(for: asset.resources[0])
             XCTAssertEqual(observation != nil, scenario == "neutral", scenario)
             let refresh = try await f.store.livePhotoAssetsNeedingDescriptor(context: f.photos.context, now: Date(), limit: 1)
-            XCTAssertEqual(refresh, ["content", "unknown", "earlier-change"].contains(scenario) ? [asset.assetID] : [], scenario)
+            XCTAssertEqual(refresh.map(\.assetID), ["content", "unknown", "earlier-change"].contains(scenario) ? [asset.assetID] : [], scenario)
         }
     }
 
@@ -208,15 +261,15 @@ final class LivePhotoStoreTests: XCTestCase {
         let migrated = try SyncStore(url: db)
         let success = try await migrated.successIdentifier(of: id)
         XCTAssertEqual(success, "retained")
-        XCTAssertEqual(try engineSQLInteger("PRAGMA user_version", at: db), 12)
+        XCTAssertEqual(try engineSQLInteger("PRAGMA user_version", at: db), 13)
     }
 
     func testMigrationRetainsSuccessAndRejectsFutureVersion() async throws {
         let f = try await makeLivePhotoStoreFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
-        XCTAssertEqual(try engineSQLInteger("PRAGMA user_version", at: f.db), 12)
-        try injectEngineSQL("PRAGMA user_version = 13", at: f.db)
-        XCTAssertThrowsError(try SyncStore(url: f.db))
         XCTAssertEqual(try engineSQLInteger("PRAGMA user_version", at: f.db), 13)
+        try injectEngineSQL("PRAGMA user_version = 14", at: f.db)
+        XCTAssertThrowsError(try SyncStore(url: f.db))
+        XCTAssertEqual(try engineSQLInteger("PRAGMA user_version", at: f.db), 14)
     }
 }
 

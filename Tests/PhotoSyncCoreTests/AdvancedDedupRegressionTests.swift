@@ -11,6 +11,36 @@ private let backgroundPreparationContract = "background-preparation-v2"
 private let preparationP95BudgetMS: Double = 2000
 
 final class AdvancedDedupRegressionTests: XCTestCase {
+    func testProductionModelRecoversAnIncompleteCompiledCache() async throws {
+        let cache = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let previous = ProcessInfo.processInfo.environment["PHOTOSYNC_MODEL_CACHE_DIR"]
+        setenv("PHOTOSYNC_MODEL_CACHE_DIR", cache.path, 1)
+        defer {
+            if let previous { setenv("PHOTOSYNC_MODEL_CACHE_DIR", previous, 1) }
+            else { unsetenv("PHOTOSYNC_MODEL_CACHE_DIR") }
+            try? FileManager.default.removeItem(at: cache)
+        }
+        let root = try DedupConfiguration.bundledResourceDirectory()
+        let config = try DedupConfiguration.loadValidated(resourceDirectory: root)
+        let policy = try ModelExecutionPolicy.loadValidated(resourceDirectory: root)
+        let selfTest = try ModelSelfTest.loadValidated(resourceDirectory: root, policy: policy)
+        let modelURL = root.appendingPathComponent("SSCDLarge.mlpackage")
+        let compiled = try CoreMLFingerprinter.compiledModel(modelURL: modelURL, configuration: config.fingerprint)
+        // Reproduce an existing directory whose compiled weights have disappeared.
+        // Only this test's UUID cache is modified, never the machine's model cache.
+        for entry in try FileManager.default.contentsOfDirectory(at: compiled, includingPropertiesForKeys: nil) {
+            try FileManager.default.removeItem(at: entry)
+        }
+        try Data("incomplete compiled model".utf8).write(to: compiled.appendingPathComponent("model.mil"))
+        let events = P12NativeEvents()
+        let model = try CoreMLFingerprinter(modelURL: modelURL, configuration: config.fingerprint,
+            policy: policy, selfTest: selfTest, diagnostics: { events.append($0) })
+        do { try await model.prepareExecution() }
+        catch { XCTFail("A regenerable compiled cache must recover before blocking imports: \(error)"); return }
+        XCTAssertTrue(events.values.contains { $0["stage"] == "validation" && $0["result"] == "passed" })
+        XCTAssertEqual(events.values.filter { $0["stage"] == "self-test" && $0["result"] == "passed" }.count, 4)
+    }
+
     func testBundledModelInstancesValidateApprovedNativeConfigurations() async throws {
         let root = try DedupConfiguration.bundledResourceDirectory()
         let config = try DedupConfiguration.loadValidated(resourceDirectory: root)

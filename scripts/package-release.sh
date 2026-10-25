@@ -32,7 +32,7 @@ ui_args=(--ui-profile "$ui_profile")
 [[ "$ui_allow_focus" == 0 ]] || ui_args+=(--ui-allow-focus)
 
 cd "${0:A:h:h}"
-release_name=0.3.0-beta9
+release_name=0.3.0-beta10
 release_root="$PWD/outputs/releases"
 final_release_dir="$release_root/$release_name"
 
@@ -175,8 +175,8 @@ codesign --force --sign - --timestamp=none "$app_path"
 codesign --verify --deep --strict --all-architectures "$app_path"
 [[ -s "$app_path/Contents/Resources/Assets.car" && -s "$app_path/Contents/Resources/PhotosYNC.icns" ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_path/Contents/Info.plist")" == '0.3.0' ]]
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app_path/Contents/Info.plist")" == '26' ]]
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :PhotoSyncReleaseChannel' "$app_path/Contents/Info.plist")" == 'beta9' ]]
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app_path/Contents/Info.plist")" == '27' ]]
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :PhotoSyncReleaseChannel' "$app_path/Contents/Info.plist")" == 'beta10' ]]
 for architecture in arm64 x86_64; do
   lipo "$app_path/Contents/MacOS/PhotosYNC" -verify_arch "$architecture"
   lipo "$app_path/Contents/Frameworks/PhotoSyncCore.framework/Versions/A/PhotoSyncCore" -verify_arch "$architecture"
@@ -197,7 +197,7 @@ continuation_result_hash=$(shasum -a 256 "$release_dir/validation/continuation-r
 {
   print "release=$release_name"
   print "source_commit=$source_commit"
-  print 'build_number=26'
+  print 'build_number=27'
   print 'signing=ad-hoc; notarized=no'
   print 'architectures=arm64 x86_64'
   print 'minimum_macos=13.0'

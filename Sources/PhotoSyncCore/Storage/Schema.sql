@@ -140,6 +140,7 @@ CREATE TABLE IF NOT EXISTS live_photo_inventory_item (
  context_id TEXT NOT NULL, asset_id TEXT NOT NULL, revision TEXT NOT NULL,
  status TEXT NOT NULL, retry_count INTEGER NOT NULL DEFAULT 0, next_retry_at REAL,
  is_live_photo INTEGER NOT NULL, descriptor BLOB,
+ processed_once INTEGER NOT NULL DEFAULT 0, review_generation INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(context_id, asset_id)
 );
 CREATE INDEX IF NOT EXISTS live_photo_inventory_queue ON live_photo_inventory_item(context_id, status, next_retry_at, asset_id);
@@ -147,4 +148,8 @@ CREATE INDEX IF NOT EXISTS live_photo_unknown_descriptor ON live_photo_inventory
 CREATE INDEX IF NOT EXISTS live_photo_complete_candidates ON live_photo_inventory_item(context_id,asset_id,status) WHERE is_live_photo=1 AND status!='deleted';
 CREATE INDEX IF NOT EXISTS file_live_photo_owner ON file_record(live_photo_operation_id);
 
-PRAGMA user_version = 12;
+CREATE TABLE IF NOT EXISTS live_photo_history_cursor (
+ context_id TEXT PRIMARY KEY, context_epoch INTEGER NOT NULL, receipt_version INTEGER NOT NULL, token BLOB,
+ needs_catalog INTEGER NOT NULL DEFAULT 0
+);
+PRAGMA user_version = 13;

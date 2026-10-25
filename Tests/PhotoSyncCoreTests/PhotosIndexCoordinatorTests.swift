@@ -6,6 +6,39 @@ import Photos
 @testable import PhotoSyncCore
 
 final class PhotosIndexCoordinatorTests: XCTestCase {
+    func testMetadataMaintenanceDoesNotPresentAnalysisButChangedPhotoDoes() async throws {
+        for dateChanged in [false, true] {
+            let f = try fixture(), metadataGate = CoordinatorGate(), readGate = CoordinatorGate()
+            await f.photos.set([descriptor(f.photos.context)])
+            try await f.coordinator.reconcile(); await f.coordinator.processDueWork(now: now)
+            let delta = await f.photos.changeFacts([descriptor(f.photos.context, revision: "updated",
+                date: Date(timeIntervalSinceReferenceDate: dateChanged ? 200 : 100))], changed: ["asset"])
+            await f.coordinator.libraryChanged(.incremental(delta))
+            await f.photos.gateNextDelta(metadataGate)
+            if dateChanged { await f.photos.gateNextRead(readGate) }
+            let work = Task { await f.coordinator.processDueWork(now: now) }
+            await metadataGate.waitUntilEntered()
+            var snapshot = EngineSnapshot()
+            snapshot.indexActivity = await f.coordinator.activity(now: now)
+            snapshot.indexProgress = await f.coordinator.progress()
+            XCTAssertFalse(SyncStatusPresentation(snapshot: snapshot).progressRows.contains { $0.id == "visualIndex" },
+                "Refreshing catalog metadata without image work must not flash an analysis task")
+            try await assertNil(try await f.coordinator.readyToken())
+            await metadataGate.release()
+            if dateChanged {
+                await readGate.waitUntilEntered()
+                snapshot.indexActivity = await f.coordinator.activity(now: now)
+                snapshot.indexProgress = await f.coordinator.progress()
+                XCTAssertTrue(SyncStatusPresentation(snapshot: snapshot).progressRows.contains { $0.id == "visualIndex" && $0.active },
+                    "A genuinely changed photo must show its actual analysis")
+                try await assertNil(try await f.coordinator.readyToken())
+                await readGate.release()
+            }
+            await work.value
+            try await assertNotNil(try await f.coordinator.readyToken())
+            await assertEqual(await f.model.count, dateChanged ? 2 : 1)
+        }
+    }
     func testUnchangedPeriodicMaintenanceKeepsPublicationAndSkipsCatalog() async throws {
         let f = try fixture(); await f.photos.set([descriptor(f.photos.context)])
         try await f.coordinator.reconcile(); await f.coordinator.processDueWork(now: now)
@@ -2002,7 +2035,7 @@ private actor CoordinatorPhotos: PhotosIndexGateway {
         return .init(generation: generation, candidates: [])
     }
     // This synthetic producer completely controls each descriptor/event interval.
-    func coverPersistentHistory(from previous: LibraryResumeCheckpoint, through proposed: LibraryResumeCheckpoint) async throws -> Bool { true }
+    func coverPersistentHistory(from previous: LibraryResumeCheckpoint, through proposed: LibraryResumeCheckpoint) async throws -> Bool { try await resumeContext(previous) }
     func contextCheckpoint() async throws -> LibraryResumeCheckpoint? {
         checkpointCaptured = true
         return .init(context: replacementContext ?? context, archivedChangeToken: Data([UInt8(generation)]), photosGeneration: generation)
@@ -2021,6 +2054,8 @@ private actor CoordinatorPhotos: PhotosIndexGateway {
         requestedLimits.append(limit); return pages[offset]
     }
     private(set) var deltaRequests: [[String]] = []
+    private var deltaGate: CoordinatorGate?
+    func gateNextDelta(_ gate: CoordinatorGate) { deltaGate = gate }
     private var missingDelta = false
     func setMissingDelta(_ value: Bool) { missingDelta = value }
     func changeFacts(_ descriptors: [RepresentationDescriptor], exclusions: [RepresentationCatalogExclusion] = [],
@@ -2030,6 +2065,7 @@ private actor CoordinatorPhotos: PhotosIndexGateway {
         return .init(context: context, fromGeneration: from, toGeneration: generation, changedAssetIDs: changed, deletedAssetIDs: deleted)
     }
     func representationDelta(_ delta: PhotosIndexDelta) async throws -> RepresentationPage {
+        if let gate = deltaGate { deltaGate = nil; await gate.hold() }
         deltaRequests.append(delta.changedAssetIDs)
         guard delta.toGeneration == generation else { throw PhotoKitGatewayError.libraryChanged }
         let ids = Set(delta.changedAssetIDs)

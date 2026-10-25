@@ -49,6 +49,111 @@ private struct CompatibleTimedFingerprinter: ImageFingerprinting {
 }
 
 final class FingerprintTests: XCTestCase {
+    private func cacheFixture() throws -> (root: URL, cache: CompiledModelCache, compiled: URL) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let compiled = root.appendingPathComponent("compiler-output.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(at: compiled, withIntermediateDirectories: true)
+        try Data("valid".utf8).write(to: compiled.appendingPathComponent("payload"))
+        return (root, CompiledModelCache(root: root.appendingPathComponent("cache"), key: "test-model"), compiled)
+    }
+
+    private func loadCachedFixture(_ url: URL) throws -> String {
+        guard (try? String(contentsOf: url.appendingPathComponent("payload"), encoding: .utf8)) == "valid" else {
+            throw NSError(domain: MLModelErrorDomain, code: 0)
+        }
+        return "loaded"
+    }
+
+    func testCompiledCacheRepairsBadHitAndReusesPublishedReplacement() throws {
+        let f = try cacheFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let legacy = f.cache.root.appendingPathComponent("test-model.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data("old".utf8).write(to: legacy.appendingPathComponent("payload"))
+        let compiles = PhysicalStartCounter()
+        let compiler = { (destination: URL) in
+            _ = compiles.increment(); try FileManager.default.copyItem(at: f.compiled, to: destination)
+        }
+        XCTAssertEqual(try f.cache.load(compile: compiler, load: loadCachedFixture), "loaded")
+        XCTAssertEqual(try CompiledModelCache(root: f.cache.root, key: f.cache.key).load(compile: compiler, load: loadCachedFixture), "loaded")
+        XCTAssertEqual(compiles.current(), 1)
+        XCTAssertEqual(try String(contentsOf: legacy.appendingPathComponent("payload"), encoding: .utf8), "old",
+                       "Repair must not remove an artifact another instance might still reference")
+    }
+
+    func testFailedCompiledCacheRepairIsBoundedAndDoesNotPublishIt() throws {
+        for compilerFails in [false, true] {
+        let f = try cacheFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let legacy = f.cache.root.appendingPathComponent("test-model.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let compiles = PhysicalStartCounter(), loads = PhysicalStartCounter()
+        XCTAssertThrowsError(try f.cache.load(compile: {
+            _ = compiles.increment()
+            if compilerFails { throw NSError(domain: MLModelErrorDomain, code: 0) }
+            try FileManager.default.copyItem(at: f.compiled, to: $0)
+        }, load: { _ -> String in
+            _ = loads.increment(); throw NSError(domain: MLModelErrorDomain, code: 0)
+        }))
+        XCTAssertEqual(compiles.current(), 1); XCTAssertEqual(loads.current(), compilerFails ? 1 : 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.cache.root.appendingPathComponent("test-model.current").path))
+        let artifacts = try FileManager.default.contentsOfDirectory(at: f.cache.root, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "mlmodelc" }
+        XCTAssertEqual(artifacts.map { $0.resolvingSymlinksInPath() }, [legacy.resolvingSymlinksInPath()],
+                       "Only the private failed rebuild may be removed")
+        XCTAssertEqual(try f.cache.load(compile: { try FileManager.default.copyItem(at: f.compiled, to: $0) }, load: loadCachedFixture), "loaded")
+        }
+    }
+
+    func testCompiledCacheDoesNotRepairConfigurationErrors() throws {
+        let f = try cacheFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        _ = try f.cache.load(compile: { try FileManager.default.copyItem(at: f.compiled, to: $0) }, load: loadCachedFixture)
+        let compiles = PhysicalStartCounter()
+        XCTAssertThrowsError(try f.cache.load(compile: { _ = compiles.increment(); try FileManager.default.copyItem(at: f.compiled, to: $0) }, load: { _ -> String in
+            throw AdvancedDedupError.invalidConfiguration
+        }))
+        XCTAssertEqual(compiles.current(), 0)
+    }
+
+    func testCompiledCacheRecoversCorruptSelectionContents() throws {
+        for corrupt in [Data([0xff, 0xfe]), Data(repeating: 65, count: 513)] {
+            let f = try cacheFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+            _ = try f.cache.load(compile: { try FileManager.default.copyItem(at: f.compiled, to: $0) }, load: loadCachedFixture)
+            let selection = f.cache.root.appendingPathComponent("test-model.current")
+            try corrupt.write(to: selection)
+            let compiles = PhysicalStartCounter()
+            do {
+                XCTAssertEqual(try f.cache.load(compile: { _ = compiles.increment(); try FileManager.default.copyItem(at: f.compiled, to: $0) },
+                    load: loadCachedFixture), "loaded")
+            } catch { XCTFail("Owned cache metadata must be regenerated, not permanently poison the model: \(error)") }
+            XCTAssertEqual(compiles.current(), 1)
+            XCTAssertNotEqual(try Data(contentsOf: selection), corrupt)
+        }
+    }
+
+    func testConcurrentCompiledCachePreparationDefersWithoutDuplicateCompilation() throws {
+        let f = try cacheFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let finished = expectation(description: "first cache publisher finished")
+        let compiles = PhysicalStartCounter()
+        DispatchQueue.global().async {
+            defer { finished.fulfill() }
+            do {
+                let result = try f.cache.load(compile: { destination in
+                    _ = compiles.increment(); entered.signal()
+                    guard release.wait(timeout: .now() + 5) == .success else { throw ModelExecutionUnavailable(detail: "test gate timed out") }
+                    try FileManager.default.copyItem(at: f.compiled, to: destination)
+                }, load: { url in try String(contentsOf: url.appendingPathComponent("payload"), encoding: .utf8) })
+                XCTAssertEqual(result, "valid")
+            } catch { XCTFail("Unexpected cache publisher failure: \(error)") }
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        XCTAssertThrowsError(try f.cache.load(compile: { _ = compiles.increment(); try FileManager.default.copyItem(at: f.compiled, to: $0) }, load: loadCachedFixture)) {
+            XCTAssertTrue($0 is ModelExecutionUnavailable)
+        }
+        release.signal(); wait(for: [finished], timeout: 5)
+        XCTAssertEqual(try f.cache.load(compile: { _ = compiles.increment(); try FileManager.default.copyItem(at: f.compiled, to: $0) }, load: loadCachedFixture), "loaded")
+        XCTAssertEqual(compiles.current(), 1)
+    }
+
     private func configuration(side: Int = 4) throws -> FingerprintConfiguration {
         try FingerprintConfiguration(modelSHA256: String(repeating: "a", count: 64), inputSide: side,
                                      resizeMode: .stretchFullFrame, colorSpace: "sRGB",

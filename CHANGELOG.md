@@ -2,7 +2,15 @@
 
 只记录各版本已交付的变化；不把计划或开发测试当作发布。0.3 beta 系列及 0.2.9 为本地交付；GitHub 的 0.2.0–0.2.4 曾因严重缺陷撤下，标签保留。本文件不表示历史资产当前可下载。
 
-现有包均为 ad-hoc 签名、未公证。升级前正常退出并备份完整 Application Support/PhotoSync（含 WAL/SHM）；当前 schema v12，不支持直接降级。每包的精确源码、验证与校验以 `PhotosYNC.provenance`、`validation/validation.json`、`SHA256SUMS` 为准。
+现有包均为 ad-hoc 签名、未公证。升级前正常退出并备份完整 Application Support/PhotoSync（含 WAL/SHM）；当前 schema v13，不支持直接降级。每包的精确源码、验证与校验以 `PhotosYNC.provenance`、`validation/validation.json`、`SHA256SUMS` 为准。
+
+## 0.3.0 beta10 — 2026-10-25 · build 27
+
+- Live Photo 保留已完成识别计数；历史逐条消费，普通旧项按配对需求复核，原生候选和清理继续严格验证。
+- 修复损坏模型缓存无法恢复、模型等待时后台反复自唤醒的问题。
+- 仅维护图库 metadata 时不再闪现视觉索引任务；暂时过期的清理证据复核后可续跑。
+
+设置错误文字偶发倒置仍未复现、未修复；未新增生产图库写入或跨机验收。
 
 ## 0.3.0 beta9 — 2026-10-25 · build 26
 

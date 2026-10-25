@@ -18,6 +18,7 @@ public actor LivePhotoInventoryCoordinator {
     private struct PendingItem {
         let id = UUID()
         let item: LivePhotoAssetDescriptor
+        let reviewGeneration: Int64
         var observations = [LivePhotoObservation]()
         var validities = [LivePhotoResourceValidity]()
         var nextResource = 0
@@ -139,12 +140,15 @@ public actor LivePhotoInventoryCoordinator {
         catch { pendingItem = nil; await photos.discardPendingLivePhotoReads(); throw error }
         let refresh = try await store.livePhotoAssetsNeedingDescriptor(context: context, now: now, limit: batchSize)
         if !refresh.isEmpty {
-            let assets = try await photos.livePhotoAssets(assetIDs: refresh, context: context)
+            let started = ProcessInfo.processInfo.systemUptime
+            let assets = try await photos.livePhotoAssets(assetIDs: refresh.map(\.assetID), context: context)
             guard !paused else { return false }
-            try await store.enqueueLivePhotoAssets(context: context, assets: assets)
-            for id in refresh where !assets.contains(where: { $0.assetID == id }) {
-                try await store.markLivePhotoDescriptorUnresolved(context: context, assetID: id)
+            try await store.enqueueLivePhotoAssets(context: context, assets: assets, expectedGenerations: Dictionary(uniqueKeysWithValues: refresh.map { ($0.assetID, $0.generation) }))
+            for request in refresh where !assets.contains(where: { $0.assetID == request.assetID }) {
+                try await store.markLivePhotoDescriptorUnresolved(context: context, assetID: request.assetID, expectedGeneration: request.generation)
             }
+            diagnostics.recordTiming(stage: "live_photo_descriptor_refresh_wall", seconds: ProcessInfo.processInfo.systemUptime - started)
+            diagnostics.observation(["phase": "live-photo-descriptor-refresh", "items": String(refresh.count)])
         }
         if let retained = pendingItem, retained.item.context != context || (retained.expiresAt ?? 0) <= uptime() {
             diagnostics.recordLivePhotoRetention(.parsedDiscarded)
@@ -155,14 +159,16 @@ public actor LivePhotoInventoryCoordinator {
         else { next = try await store.nextLivePhotoInventoryItem(context: context, now: now, preferNative: consecutiveNativeItems < 8) }
         guard let item = next else {
             try await finishIfReady(context: context)
-            return false
+            return !refresh.isEmpty
         }
         guard !paused, try await photos.livePhotoLibraryContext() == context else { return false }
         active = true; defer { active = false }
-        var work = pendingItem ?? PendingItem(item: item, requiresAttention: item.resources.isEmpty)
+        let generation = try await store.livePhotoInventoryGeneration(context: context, assetID: item.assetID)
+        var work = pendingItem ?? PendingItem(item: item, reviewGeneration: generation, requiresAttention: item.resources.isEmpty)
         let resuming = pendingItem != nil
         pendingItem = nil
         do {
+            guard work.reviewGeneration == generation else { throw LivePhotoReadDeferred.resourceChanged }
             try work.validities.forEach { try $0.requireCurrent() }
             if resuming { diagnostics.recordLivePhotoRetention(.parsedResumed) }
             if LivePhotoIdentificationPolicy.excludesVideo(kind: item.mediaKind, duration: item.duration, isLivePhoto: item.isLivePhoto), !item.resources.isEmpty,
@@ -170,7 +176,7 @@ public actor LivePhotoInventoryCoordinator {
                 guard !paused, try await photos.livePhotoAssets(assetIDs: [item.assetID], context: context).first == item else { throw LivePhotoReadDeferred.resourceChanged }
                 guard !paused else { return false }
                 try await store.recordLivePhotoInventoryResult(context: context, assetID: item.assetID, revision: item.revision,
-                    observations: item.resources.map { .init(resource: $0, inspection: .excludedByDuration) }, retryPolicy: .requiresAttention)
+                    observations: item.resources.map { .init(resource: $0, inspection: .excludedByDuration) }, retryPolicy: .requiresAttention, expectedGeneration: work.reviewGeneration)
                 consecutiveNativeItems = 0
                 try await finishIfReady(context: context)
                 return true
@@ -222,7 +228,7 @@ public actor LivePhotoInventoryCoordinator {
             guard !paused else { return false }
             let tickets = work.validities
             try await diagnostics.measureLivePhoto(.observationCommit, assetID: item.assetID) {
-                try await self.store.recordLivePhotoInventoryResult(context: context, assetID: item.assetID, revision: item.revision, observations: work.observations, retryPolicy: (work.requiresAttention || work.observations.isEmpty) ? .requiresAttention : .automatic(nextRetryAt: self.wallNow().addingTimeInterval(60)), observationsAreCurrent: { try tickets.forEach { try $0.requireCurrent() }; return true })
+                try await self.store.recordLivePhotoInventoryResult(context: context, assetID: item.assetID, revision: item.revision, observations: work.observations, retryPolicy: (work.requiresAttention || work.observations.isEmpty) ? .requiresAttention : .automatic(nextRetryAt: self.wallNow().addingTimeInterval(60)), expectedGeneration: work.reviewGeneration, observationsAreCurrent: { try tickets.forEach { try $0.requireCurrent() }; return true })
             }
             consecutiveNativeItems = item.isLivePhoto ? min(8, consecutiveNativeItems + 1) : 0
             try await finishIfReady(context: context)

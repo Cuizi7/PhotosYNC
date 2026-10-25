@@ -147,8 +147,9 @@ public actor CoreMLFingerprinter: ImageFingerprinting, ModelExecutionRecovering 
         execution = PhysicalModelExecution(configuration: configuration, selfTests: selfTest.cases,
             candidates: policy.candidates, now: now,
             factory: { backend in
-                let compiled = try Self.compiledModel(modelURL: modelURL, configuration: configuration)
-                return try NativeModelSession(compiledURL: compiled, configuration: configuration, backend: backend)
+                try Self.loadCompiledModel(modelURL: modelURL, configuration: configuration, diagnostics: diagnostics) {
+                    try NativeModelSession(compiledURL: $0, configuration: configuration, backend: backend)
+                }
             }, diagnostics: diagnostics)
     }
 
@@ -175,10 +176,11 @@ public actor CoreMLFingerprinter: ImageFingerprinting, ModelExecutionRecovering 
               Self.packageSHA256(modelURL) == configuration.modelSHA256 else {
             throw AdvancedDedupError.modelMismatch
         }
-        let compiledURL = try Self.compiledModel(modelURL: modelURL, configuration: configuration)
         let runtime = MLModelConfiguration()
         runtime.computeUnits = .cpuOnly
-        let model = try MLModel(contentsOf: compiledURL, configuration: runtime)
+        let model = try Self.loadCompiledModel(modelURL: modelURL, configuration: configuration) {
+            try MLModel(contentsOf: $0, configuration: runtime)
+        }
         let input = model.modelDescription.inputDescriptionsByName["image"]?.multiArrayConstraint
         let output = model.modelDescription.outputDescriptionsByName["embedding"]?.multiArrayConstraint
         guard input?.shape.map(\.intValue) == [1, 3, configuration.inputSide, configuration.inputSide],
@@ -299,6 +301,13 @@ public actor CoreMLFingerprinter: ImageFingerprinting, ModelExecutionRecovering 
     }
 
     nonisolated static func compiledModel(modelURL: URL, configuration: FingerprintConfiguration) throws -> URL {
+        // Artifact-only entry for research fixtures. Product loading validates the
+        // selected artifact through loadCompiledModel before accepting a cache hit.
+        try loadCompiledModel(modelURL: modelURL, configuration: configuration) { $0 }
+    }
+
+    nonisolated static func loadCompiledModel<Model>(modelURL: URL, configuration: FingerprintConfiguration,
+        diagnostics: ([String: String]) -> Void = { _ in }, load: (URL) throws -> Model) throws -> Model {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let coreMLBuild = Bundle(for: MLModel.self).infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
         // A package hash binds conversion SDK output; OS and Core ML runtime build bind compilation.
@@ -306,20 +315,12 @@ public actor CoreMLFingerprinter: ImageFingerprinting, ModelExecutionRecovering 
         let cacheBase = ProcessInfo.processInfo.environment["PHOTOSYNC_MODEL_CACHE_DIR"]
             .map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("PhotoSyncCore-MLCache", isDirectory: true)
-        let cache = cacheBase
-        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
-        let compiledURL = cache.appendingPathComponent(key).appendingPathExtension("mlmodelc")
-        if !FileManager.default.fileExists(atPath: compiledURL.path) {
-            let compiled = try MLModel.compileModel(at: modelURL)
-            let staging = cache.appendingPathComponent("\(key)-\(UUID().uuidString)").appendingPathExtension("mlmodelc")
-            try FileManager.default.copyItem(at: compiled, to: staging)
-            defer { try? FileManager.default.removeItem(at: staging) }
-            do { try FileManager.default.moveItem(at: staging, to: compiledURL) }
-            catch {
-                guard FileManager.default.fileExists(atPath: compiledURL.path) else { throw error }
-            }
-        }
-        return compiledURL
+        return try CompiledModelCache(root: cacheBase, key: key).load(
+            compile: { destination in
+                let temporary = try MLModel.compileModel(at: modelURL)
+                defer { try? FileManager.default.removeItem(at: temporary) }
+                try FileManager.default.copyItem(at: temporary, to: destination)
+            }, load: load, diagnostics: diagnostics)
     }
 
     public static func packageSHA256(_ url: URL) -> String? {
@@ -374,6 +375,84 @@ public actor CoreMLFingerprinter: ImageFingerprinting, ModelExecutionRecovering 
         guard let pointer = path.withCString({ realpath($0, nil) }) else { return nil }
         defer { free(pointer) }
         return String(cString: pointer)
+    }
+}
+
+/// Cache entries are immutable once published: a repair must not remove files
+/// that an already-loaded model in another instance may still consume.
+struct CompiledModelCache: Sendable {
+    let root: URL
+    let key: String
+
+    func load<Model>(compile: (URL) throws -> Void, load: (URL) throws -> Model,
+                     diagnostics: ([String: String]) -> Void = { _ in }) throws -> Model {
+        guard !key.isEmpty, key.utf8.allSatisfy({ (45...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 95 }),
+              !key.contains("/") else { throw AdvancedDedupError.invalidConfiguration }
+        let directory = root.resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let lockURL = directory.appendingPathComponent(key + ".lock")
+        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        var attributes = stat()
+        guard fstat(fd, &attributes) == 0, attributes.st_mode & S_IFMT == S_IFREG,
+              attributes.st_uid == getuid(), attributes.st_nlink == 1 else { throw AdvancedDedupError.invalidConfiguration }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            diagnostics(["phase": "model-cache", "event": "busy", "result": "waiting"])
+            throw ModelExecutionUnavailable(detail: "Model cache preparation is in progress")
+        }
+        defer { _ = flock(fd, LOCK_UN) }
+        let selection = directory.appendingPathComponent(key + ".current")
+        let legacy = directory.appendingPathComponent(key).appendingPathExtension("mlmodelc")
+        var existing: URL?
+        if FileManager.default.fileExists(atPath: selection.path) {
+            let values = try selection.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true else { throw AdvancedDedupError.invalidConfiguration }
+            let prefix = key + "-", suffix = ".mlmodelc"
+            // A malformed owned pointer is a cache miss. Reject unsafe file types,
+            // but let interrupted/corrupt regular-file contents be regenerated.
+            if (values.fileSize ?? Int.max) <= 512,
+               let name = try? String(contentsOf: selection, encoding: .utf8),
+               name.hasPrefix(prefix), name.hasSuffix(suffix), !name.contains("/"),
+               UUID(uuidString: String(name.dropFirst(prefix.count).dropLast(suffix.count))) != nil {
+                existing = directory.appendingPathComponent(name)
+            }
+        }
+        if existing == nil, FileManager.default.fileExists(atPath: legacy.path) { existing = legacy }
+        if let existing, FileManager.default.fileExists(atPath: existing.path) {
+            let values = try existing.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values.isDirectory == true, values.isSymbolicLink != true else { throw AdvancedDedupError.invalidConfiguration }
+            do {
+                let result = try load(existing)
+                diagnostics(["phase": "model-cache", "event": "hit", "result": "loaded"])
+                return result
+            } catch {
+                // Shape/configuration failures and numerical self-test failures are
+                // not cache corruption. Only a native model-load error is repaired.
+                guard (error as NSError).domain == MLModelErrorDomain else { throw error }
+                diagnostics(["phase": "model-cache", "event": "invalid", "result": "load-failed"])
+            }
+        }
+        let candidate = directory.appendingPathComponent(key + "-" + UUID().uuidString).appendingPathExtension("mlmodelc")
+        let started = ProcessInfo.processInfo.systemUptime
+        diagnostics(["phase": "model-cache", "event": "rebuild", "result": "started"])
+        do {
+            try compile(candidate)
+            let result = try load(candidate)
+            // Publish only a successfully loaded artifact. The directory itself is
+            // never moved after load because Core ML may lazily read its contents.
+            try Data(candidate.lastPathComponent.utf8).write(to: selection, options: .atomic)
+            diagnostics(["phase": "model-cache", "event": "rebuild", "result": "loaded",
+                         "elapsedMS": String((ProcessInfo.processInfo.systemUptime - started) * 1000)])
+            return result
+        } catch {
+            // This unpublished UUID is owned by this call; old published artifacts
+            // are retained, and the normal model retry/fallback policy still applies.
+            try? FileManager.default.removeItem(at: candidate)
+            diagnostics(["phase": "model-cache", "event": "rebuild", "result": "failed",
+                         "elapsedMS": String((ProcessInfo.processInfo.systemUptime - started) * 1000)])
+            throw error
+        }
     }
 }
 

@@ -118,9 +118,8 @@ public actor PhotosIndexCoordinator {
                 if let context = try await store.inventoryContext() {
                     try await photos.restoreInventoryContext(context)
                 }
-                if let checkpoint = try await store.libraryResumeCheckpoint() {
-                    requiresMetadataVerification = try await !photos.resumeContext(checkpoint)
-                }
+                // Recovery below is the single owner of history replay. Resuming
+                // here as well would consume the same old catalog checkpoint twice.
                 started = true
             }
             let previousCheckpoint = try await store.libraryResumeCheckpoint()
@@ -475,11 +474,19 @@ public actor PhotosIndexCoordinator {
     }
 
     public func activity(now: Date? = nil) async -> IndexActivity {
-        if reconciling || performingRead { return .working }
-        guard !paused else { return .waiting }
+        if performingRead { return .working }
         guard let queue = try? await store.indexWorkSchedule(now: now ?? wallNow()) else { return .waiting }
         let admission = await photos.representationReadAdmission()
-        if reconciling || performingRead { return .working }
+        if performingRead { return .working }
+        // Catalog freshness gates writes, but does not mean an image is being
+        // analyzed. A completed catalog with no queued images only needs maintenance.
+        // Once metadata discovers actual image work, the normal task state applies.
+        if !queue.pending, reconciledContext != nil, issue == nil {
+            if reconciling || applyingDelta || needsReconciliation || pendingDelta != nil || acknowledgedGeneration == nil { return .maintaining }
+            return .idle
+        }
+        guard !paused else { return .waiting }
+        if reconciling { return .working }
         if !paused, admission == .available, issue == nil,
            needsReconciliation || pendingDelta != nil || queue.due { return .queued }
         if queue.pending || needsReconciliation || pendingDelta != nil || acknowledgedGeneration == nil { return .waiting }

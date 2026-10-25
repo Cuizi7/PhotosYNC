@@ -974,7 +974,8 @@ final class PhotoKitContractTests: XCTestCase {
             try await f.coordinator.reconcile()
             XCTAssertEqual(try engineSQLInteger("SELECT COUNT(*) FROM photos_representation WHERE asset_id='page0' AND state='pending' AND vector IS NOT NULL", at: f.db), 1)
             let activeCheckpoint = try await f.store.libraryResumeCheckpoint()
-            XCTAssertEqual(activeCheckpoint?.archivedChangeToken, Data([startupGap ? 2 : 1]))
+            XCTAssertEqual(activeCheckpoint?.archivedChangeToken, Data([1]), "The catalog retains its pre-replay checkpoint; it no longer performs a second startup replay")
+            if startupGap { XCTAssertEqual(try f.store.livePhotoHistoryCursor(context: f.context).token, Data([2])) }
             XCTAssertEqual(try engineSQLInteger("SELECT COUNT(*) FROM photos_content_change", at: f.db), 0)
             let ready = try await f.coordinator.readyToken(); XCTAssertNil(ready)
             let reopened = try SyncStore(url: f.db), lifecycle = FakePhotoKitLifecycle()
@@ -1314,13 +1315,170 @@ final class PhotoKitContractTests: XCTestCase {
         let previousValue = try await f.gateway.contextCheckpoint(), previous = try XCTUnwrap(previousValue)
         f.lifecycle.persistentToken += 1
         f.lifecycle.replayDeletedIDs = ["historical-photo"]
-        f.lifecycle.afterReplay = {
+        f.lifecycle.afterLivePhotoReplay = {
             XCTAssertEqual(try? engineSQLInteger("SELECT COUNT(*) FROM live_photo_group WHERE deleted=1", at: f.db), 1)
         }
         let proposedValue = try await f.gateway.contextCheckpoint(), proposed = try XCTUnwrap(proposedValue)
         _ = try await f.gateway.coverPersistentHistory(from: previous, through: proposed)
         let group = try await f.store.livePhotoGroup(context: context, contentIdentifier: "history-pair")
         XCTAssertEqual(group?.deleted, true)
+    }
+
+    func testRepeatedVisualHistoryDoesNotRevokeNewerLivePhotoInspection() async throws {
+        let f = try continuityFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        try await f.coordinator.reconcile()
+        let context = try await f.gateway.livePhotoLibraryContext()
+        let item = livePhotoAsset(context: context, id: "history-native", isLivePhoto: true)
+        try await f.store.ensureLivePhotoInventory(context: context)
+        try await f.store.enqueueLivePhotoAssets(context: context, assets: [item])
+        let result = LivePhotoObservation(resource: item.resources[0], inspection: .noIdentifier)
+        try await f.store.recordLivePhotoInventoryResult(context: context, assetID: item.assetID, revision: item.revision,
+            observations: [result], retryPolicy: .requiresAttention)
+        let priorValue = try await f.gateway.contextCheckpoint(), prior = try XCTUnwrap(priorValue)
+        f.lifecycle.persistentToken += 1; f.lifecycle.replayUpdatedIDs = [item.assetID]
+        let nextValue = try await f.gateway.contextCheckpoint(), next = try XCTUnwrap(nextValue)
+        _ = try await f.gateway.coverPersistentHistory(from: prior, through: next)
+        try await f.store.enqueueLivePhotoAssets(context: context, assets: [item])
+        try await f.store.recordLivePhotoInventoryResult(context: context, assetID: item.assetID, revision: item.revision,
+            observations: [result], retryPolicy: .requiresAttention)
+        _ = try await f.gateway.coverPersistentHistory(from: prior, through: next)
+        let current = try await f.store.livePhotoObservation(for: item.resources[0])
+        XCTAssertNotNil(current, "Already consumed history cannot revoke a later successful inspection")
+        let summary = try await f.store.livePhotoInventorySummary(context: context)
+        XCTAssertEqual(summary.identified, 1)
+    }
+
+    func testLivePhotoHistoryRetainsCommittedPrefixAndDoesNotUseALaterSampledToken() async throws {
+        let f = try continuityFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        try await f.coordinator.reconcile()
+        let context = try await f.gateway.livePhotoLibraryContext()
+        let priorValue = try await f.gateway.contextCheckpoint(), prior = try XCTUnwrap(priorValue)
+        f.lifecycle.liveHistoryRecords = [(2, ["first"], []), (3, ["second"], [])]
+        f.lifecycle.liveHistoryFailureAt = 3
+        f.lifecycle.persistentToken = 3
+        let nextValue = try await f.gateway.contextCheckpoint(), next = try XCTUnwrap(nextValue)
+        await assertThrows({ _ = try await f.gateway.coverPersistentHistory(from: prior, through: next) })
+        XCTAssertEqual(try f.store.livePhotoHistoryCursor(context: context).token, Data([2]))
+        XCTAssertEqual(try f.store.livePhotoHistoryCursor(context: context).version, 1)
+        // A new adapter/store session must restart at the last actual accepted record.
+        let reopened = try SyncStore(url: f.db), lifecycle = FakePhotoKitLifecycle()
+        lifecycle.candidates = f.lifecycle.candidates
+        lifecycle.liveHistoryRecords = f.lifecycle.liveHistoryRecords; lifecycle.persistentToken = 3
+        let gateway = PhotoKitGateway(lifecycle: lifecycle, catalogBatchSize: 128)
+        gateway.attachIndexStore(reopened); try await gateway.restoreInventoryContext(context)
+        let proposalValue = try await gateway.contextCheckpoint(), proposal = try XCTUnwrap(proposalValue)
+        _ = try await gateway.coverPersistentHistory(from: prior, through: proposal)
+        XCTAssertEqual(lifecycle.liveReplayedTokens, [2])
+        XCTAssertEqual(try reopened.livePhotoHistoryCursor(context: context).token, Data([3]))
+        lifecycle.liveHistoryRecords = []
+        lifecycle.afterLivePhotoReplay = { lifecycle.persistentToken = 4 }
+        _ = try await gateway.coverPersistentHistory(from: prior, through: proposal)
+        XCTAssertEqual(try reopened.livePhotoHistoryCursor(context: context).token, Data([3]), "An empty fetch cannot acknowledge a token sampled after it")
+    }
+
+    func testOlderVisualReplayDoesNotRevokeLivePhotoResourceTicket() async throws {
+        for visualExpired in [false, true] {
+        let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
+        let store = try SyncStore(url: root.appendingPathComponent("isolated.sqlite")), lifecycle = FakePhotoKitLifecycle()
+        let reader = LivePhotoRawResourceReader(requester: BufferedLivePhotoRequester(chunks: [Data([1, 2, 3])]),
+            storage: .init(root: root.appendingPathComponent("raw")))
+        let gateway = PhotoKitGateway(lifecycle: lifecycle, livePhotoRawReader: reader, livePhotoResourceIsCurrent: { _ in true })
+        gateway.attachIndexStore(store)
+        let priorValue = try await gateway.contextCheckpoint(), prior = try XCTUnwrap(priorValue)
+        _ = try store.consumeLivePhotoHistoryRecord(context: prior.context, expectedVersion: 0, token: Data([2]), changed: [], deleted: [])
+        let ref = LivePhotoResourceRef.photos(contextID: prior.context.id, assetID: "asset", resourceKey: "original", revision: "r1")
+        let lease = try await gateway.readLivePhotoResource(ref, purpose: .inventory, budget: LivePhotoResourceBudget())
+        lifecycle.persistentToken = 2; lifecycle.replayContentChangeIDs = ["asset"]; lifecycle.liveHistoryRecords = []
+        let nextValue = try await gateway.contextCheckpoint(), next = try XCTUnwrap(nextValue)
+        if visualExpired {
+            lifecycle.replayError = NSError(domain: PHPhotosErrorDomain, code: PHPhotosError.persistentChangeTokenExpired.rawValue)
+            lifecycle.ignoreVisualReplayErrorForLP = true
+        }
+        _ = try await gateway.coverPersistentHistory(from: prior, through: next)
+        XCTAssertNoThrow(try lease.validity?.requireCurrent(), "Old visual history must not invalidate a newer LP resource read")
+        XCTAssertEqual(try store.livePhotoHistoryCursor(context: prior.context).version, 1, "A healthy LP receipt must not be rebased by visual expiry")
+        }
+    }
+
+    func testHistoryScopeRecoveryForcesFreshAllMediaCatalogAfterCrashOrCachedSnapshot() async throws {
+        for restart in [false, true] {
+            let f = try continuityFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+            try await f.coordinator.reconcile()
+            let context = try await f.gateway.livePhotoLibraryContext()
+            let cursor = try f.store.livePhotoHistoryCursor(context: context)
+            try f.store.rebaseLivePhotoHistory(context: context, expectedVersion: cursor.version, baseline: Data([2]))
+            let store = restart ? try SyncStore(url: f.db) : f.store
+            let lifecycle = restart ? FakePhotoKitLifecycle() : f.lifecycle
+            let gateway = restart ? PhotoKitGateway(lifecycle: lifecycle, catalogBatchSize: 128) : f.gateway
+            if restart { gateway.attachIndexStore(store); try await gateway.restoreInventoryContext(context) }
+            let before = lifecycle.loadCount
+            lifecycle.loadHook = {
+                // OS boundary supplies a new video/native asset not present in the
+                // cached snapshot acquired before the recovery baseline.
+                do { try store.enqueueLivePhotoCatalogAssets(context: context,
+                    assets: [livePhotoAsset(context: context, id: "new-video", kind: .video),
+                             livePhotoAsset(context: context, id: "new-native", isLivePhoto: true)]) }
+                catch { XCTFail("Catalog registration failed: \(error)") }
+            }
+            _ = try await gateway.candidateSnapshot()
+            XCTAssertEqual(lifecycle.loadCount, before + 1)
+            XCTAssertFalse(try store.livePhotoHistoryCursor(context: context).needsCatalog)
+            let video = try await store.livePhotoAssetDescriptor(context: context, assetID: "new-video")
+            XCTAssertEqual(video?.mediaKind, .video)
+            let gated = try await store.hasUnresolvedLivePhotoCandidates(context: context); XCTAssertTrue(gated)
+        }
+    }
+
+    func testExpiredLivePhotoHistoryRetainsCompletionButRequiresFreshNativeEvidence() async throws {
+        let f = try continuityFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        try await f.coordinator.reconcile()
+        let context = try await f.gateway.livePhotoLibraryContext()
+        let item = livePhotoAsset(context: context, id: "prior-native", isLivePhoto: true)
+        try await f.store.ensureLivePhotoInventory(context: context)
+        try await f.store.enqueueLivePhotoAssets(context: context, assets: [item])
+        try await f.store.recordLivePhotoInventoryResult(context: context, assetID: item.assetID, revision: item.revision,
+            observations: [.init(resource: item.resources[0], inspection: .noIdentifier)], retryPolicy: .requiresAttention)
+        let priorValue = try await f.gateway.contextCheckpoint(), prior = try XCTUnwrap(priorValue)
+        f.lifecycle.persistentToken = 2
+        let nextValue = try await f.gateway.contextCheckpoint(), next = try XCTUnwrap(nextValue)
+        f.lifecycle.replayError = NSError(domain: PHPhotosErrorDomain, code: PHPhotosError.persistentChangeTokenExpired.rawValue)
+        _ = try await f.gateway.coverPersistentHistory(from: prior, through: next)
+        let result = try await f.store.livePhotoInventorySummary(context: context)
+        XCTAssertEqual(result.processed, 1); XCTAssertEqual(result.identified, 0); XCTAssertEqual(result.pending, 1)
+        XCTAssertEqual(try f.store.livePhotoHistoryCursor(context: context).token, Data([2]))
+        let current = try await f.store.livePhotoObservation(for: item.resources[0]); XCTAssertNil(current)
+    }
+
+    func testLivePhotoReceiptRecoversWhenVisualCheckpointIsMissing() async throws {
+        for unknownBaseline in [false, true] {
+            let f = try continuityFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+            try await f.coordinator.reconcile()
+            let context = try await f.gateway.livePhotoLibraryContext()
+            let item = livePhotoAsset(context: context, id: "offline-change")
+            try await f.store.ensureLivePhotoInventory(context: context)
+            try await f.store.enqueueLivePhotoAssets(context: context, assets: [item])
+            try await f.store.recordLivePhotoInventoryResult(context: context, assetID: item.assetID, revision: item.revision,
+                observations: [.init(resource: item.resources[0], inspection: .noIdentifier)], retryPolicy: .requiresAttention)
+            if unknownBaseline { try f.store.rebaseLivePhotoHistory(context: context, expectedVersion: 0, baseline: nil) }
+            else { _ = try f.store.consumeLivePhotoHistoryRecord(context: context, expectedVersion: 0, token: Data([1]), changed: [], deleted: []) }
+            try injectEngineSQL("UPDATE dedup_index_state SET resume_checkpoint=NULL", at: f.db)
+            let reopened = try SyncStore(url: f.db), lifecycle = FakePhotoKitLifecycle()
+            lifecycle.candidates = f.lifecycle.candidates; lifecycle.persistentToken = 2; lifecycle.replayUpdatedIDs = [item.assetID]
+            let gateway = PhotoKitGateway(lifecycle: lifecycle, catalogBatchSize: 128)
+            let coordinator = PhotosIndexCoordinator(store: reopened, photos: gateway, fingerprinter: ContractNoReadModel(), configuration: f.configuration)
+            if unknownBaseline {
+                lifecycle.providesToken = false
+                try await coordinator.reconcile()
+                XCTAssertEqual(try reopened.livePhotoHistoryCursor(context: context).version, 1, "Still-unknown baseline cannot repeatedly invalidate the whole scope")
+                XCTAssertTrue(lifecycle.liveReplayedTokens.isEmpty, "NULL receipt cannot fall back to an obsolete visual cursor")
+                lifecycle.providesToken = true
+            }
+            try await coordinator.reconcile()
+            XCTAssertEqual(try reopened.livePhotoHistoryCursor(context: context).token, Data([2]))
+            XCTAssertFalse(try reopened.livePhotoHistoryCursor(context: context).needsCatalog)
+            let summary = try await reopened.livePhotoInventorySummary(context: context)
+            XCTAssertEqual(summary.processed, 1); XCTAssertEqual(summary.identified, 0)
+        }
     }
 
     private func enterExplicitHistoryRecovery(gateway: PhotoKitGateway, store: SyncStore) async throws {
@@ -1891,15 +2049,35 @@ private final class FakePhotoKitLifecycle: PhotoKitLifecycle, @unchecked Sendabl
     var replayedTokens: [UInt8] = []
     private(set) var replayAttempts = 0
     var afterReplay: (() -> Void)?
+    var afterLivePhotoReplay: (() -> Void)?
+    var liveHistoryRecords: [(UInt8, [String], [String])]?
+    var liveHistoryFailureAt: UInt8?
+    var ignoreVisualReplayErrorForLP = false
+    var liveReplayedTokens = [UInt8]()
     var completeReplay = true
     var replayContentChangeIDs = ["page0"]
     var replayDeletedIDs = [String]()
+    var replayUpdatedIDs = [String]()
     var replayError: Error?
     var replayEvent: PhotosIndexChange?
     func archivedChangeToken() throws -> Data? { providesToken ? Data([persistentToken]) : nil }
+    func replayLivePhotoChanges(_ token: Data, onRecord: (Data?, [String], [String]) throws -> Void) throws -> Bool {
+        if let replayError, !ignoreVisualReplayErrorForLP { throw replayError }
+        liveReplayedTokens.append(token.first ?? 0)
+        if let records = liveHistoryRecords {
+            for (endpoint, changed, deleted) in records where endpoint > (token.first ?? 0) {
+                if endpoint == liveHistoryFailureAt { throw PhotoKitGatewayError.libraryUnavailable }
+                try onRecord(Data([endpoint]), changed, deleted)
+            }
+        } else if (token.first ?? 0) < persistentToken {
+            try onRecord(Data([persistentToken]), replayUpdatedIDs, replayDeletedIDs)
+        }
+        afterLivePhotoReplay?()
+        return completeReplay
+    }
     func replayPersistentChanges(_ token: Data, onChange: (PhotosIndexChange) -> Void, onContentChange: ([String]) -> Void,
                                  onClassifiedChanges: ([String], [String]) throws -> Void) throws -> Bool {
-        try onClassifiedChanges([], replayDeletedIDs)
+        try onClassifiedChanges(replayUpdatedIDs, replayDeletedIDs)
         return try replayPersistentChanges(token, onChange: onChange, onContentChange: onContentChange)
     }
     func replayPersistentChanges(_ token: Data, onChange: (PhotosIndexChange) -> Void, onContentChange: ([String]) -> Void) throws -> Bool {

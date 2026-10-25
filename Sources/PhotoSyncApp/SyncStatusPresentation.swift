@@ -39,7 +39,7 @@ struct SyncStatusPresentation {
         let preparing = snapshot.indexActivity == .working || snapshot.indexActivity == .queued || livePhotoRunnable(.identification)
         let attention = (snapshot.indexProgress?.requiresAttentionAssets ?? 0) > 0 || (snapshot.livePhotoInventory?.requiresAttention ?? 0) > 0 || snapshot.livePhotoWork.requiresAttentionGroups > 0 || snapshot.livePhotoActivities.contains { if case .requiresAttention = $0 { return true }; return false } || (hasFileOrSubmissionIssue(issues, enabledSourceIDs: enabledSourceIDs) && (snapshot.summary?.retryPending ?? 0) == 0)
         let waiting = issues.contains(where: \.isSourceAvailability) || hasDeferredWork(for: enabledSourceIDs) ||
-            (snapshot.indexProgress.map { $0.state != .ready || $0.readErrorRepresentations > 0 } ?? false) || snapshot.indexActivity == .waiting || snapshot.hasLivePhotoWork ||
+            hasVisualAnalysis || snapshot.hasLivePhotoWork ||
             snapshot.livePhotoIssue != nil || (snapshot.summary?.pending ?? 0) > 0 || (snapshot.summary?.retryPending ?? 0) > 0 ||
             snapshot.latestScan.state != .completed || snapshot.livePhotoActivities.contains { $0 != .idle }
         return .resolve(configured: !enabledSourceIDs.isEmpty || snapshot.hasLivePhotoWork || livePhotoRunnable(.completion) || livePhotoRunnable(.identification),
@@ -111,9 +111,13 @@ struct SyncStatusPresentation {
     static let indexExplanation = "分析照片内容，帮助避免重复导入。"
     static let livePhotoExplanation = "识别照片与视频的配对关系，找到另一半后自动补齐。"
 
+    private var hasVisualAnalysis: Bool {
+        snapshot.indexActivity != .idle && snapshot.indexActivity != .maintaining
+    }
+
     var progressRows: [PreparationProgress] {
         var rows = [PreparationProgress]()
-        if let p = snapshot.indexProgress, p.state != .ready || p.readErrorRepresentations > 0 || snapshot.indexActivity != .idle {
+        if let p = snapshot.indexProgress, hasVisualAnalysis {
             let active = !snapshot.isPaused && !snapshot.storageRetryPending && !unknownMutation && (snapshot.indexActivity == .working || snapshot.indexActivity == .queued)
             let subtitle = snapshot.isPaused ? "视觉索引已暂停" : active ? "正在建立视觉索引" : p.requiresAttentionAssets > 0 ? "视觉索引" : "视觉索引等待恢复"
             let title: String, body: String

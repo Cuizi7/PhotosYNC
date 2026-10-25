@@ -129,9 +129,16 @@ protocol PhotoKitLifecycle: Sendable {
     func archivedChangeToken() throws -> Data?
     func replayPersistentChanges(_ token: Data, onChange: (PhotosIndexChange) -> Void, onContentChange: ([String]) -> Void) throws -> Bool
     func replayPersistentChanges(_ token: Data, onChange: (PhotosIndexChange) -> Void, onContentChange: ([String]) -> Void, onClassifiedChanges: ([String], [String]) throws -> Void) throws -> Bool
+    func replayLivePhotoChanges(_ token: Data, onRecord: (Data?, [String], [String]) throws -> Void) throws -> Bool
 }
 
 extension PhotoKitLifecycle {
+    // Older test adapters may lack per-record endpoints: retain obligations but
+    // never manufacture a consumption cursor from a sampled token.
+    func replayLivePhotoChanges(_ token: Data, onRecord: (Data?, [String], [String]) throws -> Void) throws -> Bool {
+        try replayPersistentChanges(token, onChange: { _ in }, onContentChange: { _ in },
+            onClassifiedChanges: { try onRecord(nil, $0, $1) })
+    }
     func attachLivePhotoInventory(store: SyncStore, context: @escaping @Sendable () -> LibraryContext) {}
     func replayPersistentChanges(_ token: Data, onChange: (PhotosIndexChange) -> Void, onContentChange: ([String]) -> Void,
                                  onClassifiedChanges: ([String], [String]) throws -> Void) throws -> Bool {
@@ -416,11 +423,12 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
         for attempt in 0..<Self.candidateLoadAttempts {
             _ = try await usableGeneration()
             do {
+                let recoveryCatalog = try state.pendingLivePhotoHistoryCatalog()
                 let snapshot = try await candidateIndex.snapshot(
                     lifecycle: lifecycle,
                     currentGeneration: { [state] in state.snapshot().generation },
                     validity: { [state] generation in state.validity(generation: generation) },
-                    needsRebuild: { [state] generation in state.needsReindex(generation: generation) }
+                    needsRebuild: { [state] generation in recoveryCatalog != nil || state.needsReindex(generation: generation) }
                 )
                 let generation = snapshot.generation
                 try verifyUsable(generation: generation)
@@ -429,6 +437,12 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
                     // unavailability and permission loss do not become retryable races.
                     try verifyUsable(generation: generation)
                     throw PhotoKitGatewayError.libraryChanged
+                }
+                if let recoveryCatalog {
+                    // loadCandidateAssets registers all image/video metadata on
+                    // the same serial queue as observer classification. A durable
+                    // flag survives crash or a later history receipt superseding it.
+                    try recoveryCatalog.store.finishLivePhotoHistoryCatalog(context: recoveryCatalog.context, expectedVersion: recoveryCatalog.version)
                 }
                 return snapshot
             } catch let error as PhotoKitGatewayError where error == .libraryChanged {
@@ -488,7 +502,8 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
         // Drain the ordered classifier before deciding whether the observer session
         // is intact. An inventory wakeup alone is not a content-continuity gap.
         let snapshot = try await candidateSnapshot()
-        if let continuous = try state.continuousInventory(previousCheckpoint: previousCheckpoint,
+        let independentRecovery = try previousCheckpoint == nil && state.hasLivePhotoRecoveryState()
+        if !independentRecovery, let continuous = try state.continuousInventory(previousCheckpoint: previousCheckpoint,
                                                           expectedGeneration: snapshot.generation) {
             diagnostics(["phase": "photos-inventory-continuity", "mode": "observer", "checkpoint": "retained"])
             return continuous
@@ -497,7 +512,14 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
         let covered: Bool
         if let previousCheckpoint, let checkpoint {
             covered = try await coverPersistentHistory(from: previousCheckpoint, through: checkpoint)
-        } else { covered = false }
+        } else {
+            if previousCheckpoint != nil || independentRecovery {
+                _ = state.beginHistoryCoverage()
+                defer { state.finishChangeDetails() }
+                _ = try consumeLivePhotoHistory(from: previousCheckpoint, baseline: checkpoint)
+            }
+            covered = false
+        }
         let decision = try state.recoveryInventory(checkpoint: checkpoint, covered: covered)
         diagnostics(["phase": "photos-inventory-continuity", "mode": "recovery",
                      "cacheContinuity": covered ? "covered" : "unknown"])
@@ -647,7 +669,7 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
               proposed.context == ticket.context, let upperGeneration = proposed.photosGeneration,
               upperGeneration >= 0, upperGeneration <= ticket.generation,
               lifecycle.currentAccess() == .authorized, lifecycle.isAvailable() else {
-            state.requireInventoryReconciliation(); return false
+            state.requireInventoryReconciliation(invalidateLivePhotoReads: false); return false
         }
         var unknown = false
         let complete: Bool
@@ -658,25 +680,32 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
                 let start = ProcessInfo.processInfo.systemUptime
                 // History identifies possible updates, not changed model inputs.
                 // The mandatory metadata inventory checks every asset's date.
-                state.invalidateActiveReads(Set(ids))
+                state.invalidateActiveReads(Set(ids), livePhotoOnly: false)
                 indexDiagnostics.recordTiming(stage: "photos_history_scope_wall", seconds: ProcessInfo.processInfo.systemUptime - start)
                 for id in ids { indexDiagnostics.recordCause(context: ticket.context, assetID: id, source: "history", generation: ticket.generation,
                     facts: ["category": "unknown", "content": "unknown", "assetContentChanged": "unknown", "visibleInputFields": "unknown", "metadataFields": "unknown"], operation: diagnostic.id) }
                 diagnostic.record(["phase": "photos-history-obligation", "source": "history", "category": "unknown", "reason": "conservative-history-identifiers", "assets": String(ids.count)])
                 for id in ids { diagnostic.record(["phase": "photos-history-sample", "source": "history", "category": "unknown", "reason": "conservative-history-identifiers"], assetID: id) }
-            }, onClassifiedChanges: { [state] changed, deleted in
-                try state.recordLivePhotoHistory(context: ticket.context, changed: changed, deleted: deleted)
             }) }
+            // Catch LP up after the visual fetch, while the same recovery fence
+            // remains closed. Its durable cursor is independent of the catalog's.
+            let livePhotoCovered = try consumeLivePhotoHistory(from: previous, baseline: proposed)
+            guard complete, livePhotoCovered else {
+                state.requireInventoryReconciliation(invalidateLivePhotoReads: false); return false
+            }
         } catch {
-            state.requireInventoryReconciliation()
+            state.requireInventoryReconciliation(invalidateLivePhotoReads: false)
             diagnostics(["phase": "photos-history-coverage", "result": "unknown", "reason": "history-unavailable"])
-            if Self.isUnusableHistoryCursor(error) { historyRetry.succeeded(); return false }
+            if Self.isUnusableHistoryCursor(error) {
+                _ = try consumeLivePhotoHistory(from: previous, baseline: proposed)
+                historyRetry.succeeded(); return false
+            }
             historyRetry.failed(); throw error
         }
         let coverage = state.historyCoverageFacts(ticket)
         guard complete, !unknown, coverage.valid,
               lifecycle.currentAccess() == .authorized, lifecycle.isAvailable() else {
-            state.requireInventoryReconciliation()
+            state.requireInventoryReconciliation(invalidateLivePhotoReads: false)
             diagnostics(["phase": "photos-history-coverage", "result": "unknown"])
             return false
         }
@@ -701,6 +730,7 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
         try historyRetry.check()
         do {
             try await restoreInventoryContext(checkpoint.context)
+            let proposed = try await contextCheckpoint()
             let generation = state.recordChange(expectingDetails: true)
             state.setReplayContext(checkpoint.context)
             let diagnostic = indexDiagnostics.operation("history-resume")
@@ -716,13 +746,11 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
                 let start = ProcessInfo.processInfo.systemUptime
                 // History identifies possible updates, not changed model inputs.
                 // The mandatory metadata inventory checks every asset's date.
-                state.invalidateActiveReads(Set(ids))
+                state.invalidateActiveReads(Set(ids), livePhotoOnly: false)
                 indexDiagnostics.recordTiming(stage: "photos_history_scope_wall", seconds: ProcessInfo.processInfo.systemUptime - start)
                 for id in ids { indexDiagnostics.recordCause(context: checkpoint.context, assetID: id, source: "history", generation: generation,
                     facts: ["category": "unknown", "content": "unknown", "assetContentChanged": "unknown", "visibleInputFields": "unknown", "metadataFields": "unknown"], operation: diagnostic.id) }
-            }, onClassifiedChanges: { [state] changed, deleted in
-                try state.recordLivePhotoHistory(context: checkpoint.context, changed: changed, deleted: deleted)
-            }), let adoptedGeneration = state.adoptContext(checkpoint.context, generation: generation, completingReplay: true) else {
+            }), try consumeLivePhotoHistory(from: checkpoint, baseline: proposed), let adoptedGeneration = state.adoptContext(checkpoint.context, generation: generation, completingReplay: true) else {
                 state.requireInventoryReconciliation(); changeChannel.send(.fullReconcileRequired); return false
             }
             try verifyUsable(generation: adoptedGeneration)
@@ -733,6 +761,51 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
             state.requireInventoryReconciliation(); changeChannel.send(.fullReconcileRequired)
             if Self.isUnusableHistoryCursor(error) { historyRetry.succeeded(); return false }
             historyRetry.failed(); throw error
+        }
+    }
+
+    private func consumeLivePhotoHistory(from legacy: LibraryResumeCheckpoint?, baseline: LibraryResumeCheckpoint?) throws -> Bool {
+        guard state.hasStore else { return true }
+        guard let store = state.beginLivePhotoHistory() else { throw PhotoKitGatewayError.libraryChanged }
+        defer { state.endLivePhotoHistory() }
+        let context = state.snapshot().context
+        guard legacy == nil || legacy?.context == context else { throw PhotoKitGatewayError.libraryChanged }
+        var cursor = try store.livePhotoHistoryCursor(context: context)
+        func rebase() throws {
+            guard lifecycle.currentAccess() == .authorized, lifecycle.isAvailable(), state.snapshot().context == context,
+                  baseline == nil || baseline?.context == context else { throw PhotoKitGatewayError.libraryChanged }
+            try store.rebaseLivePhotoHistory(context: context, expectedVersion: cursor.version, baseline: baseline?.archivedChangeToken)
+            state.requireInventoryReconciliation()
+            diagnostics(["phase": "live-photo-history", "event": "scope-revalidation", "baseline": baseline == nil ? "unknown" : "captured-before-replay"])
+        }
+        // NULL in an existing receipt is an unknown baseline, not a license to
+        // replay the obsolete visual cursor or repeatedly invalidate the scope.
+        if cursor.version > 0 && cursor.token == nil {
+            if baseline != nil { try rebase() }
+            return false
+        }
+        guard let token = cursor.token ?? legacy?.archivedChangeToken else { try rebase(); return false }
+        do {
+        let complete = try lifecycle.replayLivePhotoChanges(token) { [state, diagnostics] endpoint, changed, deleted in
+            guard lifecycle.currentAccess() == .authorized, lifecycle.isAvailable(), state.snapshot().context == context else { throw PhotoKitGatewayError.libraryChanged }
+            let started = ProcessInfo.processInfo.systemUptime
+            state.invalidateActiveReads(Set(changed + deleted), livePhotoOnly: true)
+            if let endpoint {
+                cursor.version = try store.consumeLivePhotoHistoryRecord(context: context, expectedVersion: cursor.version,
+                    token: endpoint, changed: changed, deleted: deleted)
+                cursor.token = endpoint
+            } else {
+                try store.recordLivePhotoChanges(context: context, changed: changed, deleted: deleted, deferCompleted: true)
+            }
+            diagnostics(["phase": "live-photo-history", "event": "record-consumed", "changed": String(changed.count),
+                "deleted": String(deleted.count), "cursorAdvanced": String(endpoint != nil),
+                "elapsedMS": String((ProcessInfo.processInfo.systemUptime - started) * 1000)])
+        }
+        if !complete { try rebase() }
+        return complete
+        } catch {
+            guard Self.isUnusableHistoryCursor(error) else { throw error }
+            try rebase(); return false
         }
     }
 
@@ -1270,6 +1343,16 @@ private final class SystemPhotoKitLifecycle: @unchecked Sendable, PhotoKitLifecy
     func archivedChangeToken() throws -> Data? {
         try NSKeyedArchiver.archivedData(withRootObject: photoLibrary.currentChangeToken, requiringSecureCoding: true)
     }
+    func replayLivePhotoChanges(_ token: Data, onRecord: (Data?, [String], [String]) throws -> Void) throws -> Bool {
+        guard let token = try NSKeyedUnarchiver.unarchivedObject(ofClass: PHPersistentChangeToken.self, from: token) else { return false }
+        for change in try photoLibrary.fetchPersistentChanges(since: token) {
+            let details = try change.changeDetails(for: .asset)
+            let endpoint = try NSKeyedArchiver.archivedData(withRootObject: change.changeToken, requiringSecureCoding: true)
+            try onRecord(endpoint, Array(details.updatedLocalIdentifiers.union(details.insertedLocalIdentifiers)).sorted(),
+                Array(details.deletedLocalIdentifiers).sorted())
+        }
+        return true
+    }
     func replayPersistentChanges(_ token: Data, onChange: (PhotosIndexChange) -> Void, onContentChange: ([String]) -> Void) throws -> Bool {
         try replayPersistentChanges(token, onChange: onChange, onContentChange: onContentChange, onClassifiedChanges: { _, _ in })
     }
@@ -1666,10 +1749,23 @@ private final class PhotoKitState: @unchecked Sendable {
         return try store.photosCatalogChanges(context: context, runID: runID, afterGeneration: baseline,
             throughGeneration: endpoint, afterAssetID: after, limit: limit)
     }
-    func recordLivePhotoHistory(context: LibraryContext, changed: [String], deleted: [String]) throws {
-        lock.lock(); let store = store; lock.unlock()
-        try store?.recordLivePhotoChanges(context: context, changed: changed, deleted: deleted)
+    private var consumingLivePhotoHistory = false
+    func hasLivePhotoRecoveryState() throws -> Bool {
+        lock.lock(); let store = store, context = context; lock.unlock()
+        return try store?.hasLivePhotoRecoveryState(context: context) ?? false
     }
+    func pendingLivePhotoHistoryCatalog() throws -> (store: SyncStore, context: LibraryContext, version: Int64)? {
+        lock.lock(); let store = store, context = context; lock.unlock()
+        guard let store else { return nil }
+        let receipt = try store.livePhotoHistoryCursor(context: context)
+        return receipt.needsCatalog ? (store, context, receipt.version) : nil
+    }
+    func beginLivePhotoHistory() -> SyncStore? {
+        lock.lock(); defer { lock.unlock() }
+        guard !consumingLivePhotoHistory, let store else { return nil }
+        consumingLivePhotoHistory = true; return store
+    }
+    func endLivePhotoHistory() { lock.lock(); consumingLivePhotoHistory = false; lock.unlock() }
     func recordCatalogChanges(_ delta: PhotosIndexDelta, capacity: Int, livePhotoUnchanged: Set<String> = []) -> Bool {
         lock.lock(); let store = store; lock.unlock()
         do {
@@ -1681,16 +1777,16 @@ private final class PhotoKitState: @unchecked Sendable {
     private var inventoryUnverified = false
     private var pendingChangeDetails = 0
 
-    private var reads: [UUID: (assetID: String, valid: Bool)] = [:]
+    private var reads: [UUID: (assetID: String, valid: Bool, isLivePhoto: Bool)] = [:]
     func beginRepresentationRead(_ descriptor: RepresentationDescriptor) throws -> UUID {
-        do { return try beginResourceRead(assetID: descriptor.key.assetID, context: descriptor.context) }
+        do { return try beginResourceRead(assetID: descriptor.key.assetID, context: descriptor.context, isLivePhoto: false) }
         catch is LivePhotoReadDeferred { throw PhotoKitGatewayError.libraryChanged }
     }
-    func beginResourceRead(assetID: String, context expected: LibraryContext) throws -> UUID {
+    func beginResourceRead(assetID: String, context expected: LibraryContext, isLivePhoto: Bool = true) throws -> UUID {
         lock.lock(); defer { lock.unlock() }
         guard available, context == expected else { throw PhotoKitGatewayError.libraryChanged }
         guard pendingChangeDetails == 0 else { throw LivePhotoReadDeferred.classificationPending }
-        let ticket = UUID(); reads[ticket] = (assetID, true); return ticket
+        let ticket = UUID(); reads[ticket] = (assetID, true, isLivePhoto); return ticket
     }
     func resourceReadIsCurrent(_ ticket: UUID, context expected: LibraryContext) -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -1711,9 +1807,9 @@ private final class PhotoKitState: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return available && context == expected && reads[ticket]?.valid == true
     }
-    func invalidateActiveReads(_ ids: Set<String>) {
+    func invalidateActiveReads(_ ids: Set<String>, livePhotoOnly: Bool? = nil) {
         lock.lock(); defer { lock.unlock() }
-        for (ticket, read) in reads where ids.contains(read.assetID) { reads[ticket] = (read.assetID, false) }
+        for (ticket, read) in reads where ids.contains(read.assetID) && (livePhotoOnly == nil || read.isLivePhoto == livePhotoOnly) { reads[ticket] = (read.assetID, false, read.isLivePhoto) }
     }
     func recordObserverChange() -> (generation: Int, context: LibraryContext) {
         lock.lock(); defer { lock.unlock() }
@@ -1743,9 +1839,9 @@ private final class PhotoKitState: @unchecked Sendable {
     }
     // Revoke discovery/admission continuity only. This never changes stored
     // representation readiness or successful analysis facts.
-    func requireInventoryReconciliation() {
+    func requireInventoryReconciliation(invalidateLivePhotoReads: Bool = true) {
         lock.lock(); revokeObserverContinuityLocked(); inventoryUnverified = true; unknownGeneration = generation; contentChangedIDs.removeAll()
-        for (ticket, read) in reads { reads[ticket] = (read.assetID, false) }
+        for (ticket, read) in reads where invalidateLivePhotoReads || !read.isLivePhoto { reads[ticket] = (read.assetID, false, read.isLivePhoto) }
         lock.unlock()
     }
     func finishChangeDetails() {
@@ -1817,7 +1913,7 @@ private final class PhotoKitState: @unchecked Sendable {
     func recordUnavailable() {
         lock.lock(); defer { lock.unlock() }
         revokeObserverContinuityLocked(); livePhotoIdentityKnown = false; available = false; generation += 1; indexedGeneration = nil
-        for (ticket, read) in reads { reads[ticket] = (read.assetID, false) }
+        for (ticket, read) in reads { reads[ticket] = (read.assetID, false, read.isLivePhoto) }
     }
     func markIndexed(generation expected: Int) -> Bool { lock.lock(); defer { lock.unlock() }; guard available, generation == expected else { return false }; indexedGeneration = expected; return true }
     enum Admission { case ready, libraryChanged, blockedAfterCheckpointFailure, blockedAfterUnknownOutcome }

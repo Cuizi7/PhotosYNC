@@ -83,13 +83,6 @@ struct SyncDetailsContent: View {
                     Text(progress.explanation).font(.caption).foregroundStyle(.secondary)
                     Divider()
                 }
-                if presentation.progressRows.isEmpty, let p = snapshot.indexProgress, p.state != .ready {
-                    Text("视觉索引").font(.headline)
-                    row("进度", p.totalsKnown ? "已分析 \(p.readyAssets) / \(p.totalAssets) 张" : "已分析 \(p.readyAssets) 张")
-                    if let issue = p.issue { Text(issue).font(.caption).foregroundStyle(.secondary) }
-                    Text(SyncStatusPresentation.indexExplanation).font(.caption).foregroundStyle(.secondary)
-                    Divider()
-                }
                 ForEach(presentation.summaryNotes, id: \.self) { Text($0).font(.caption).foregroundStyle(.secondary) }
                 Text("已发现的文件").font(.headline)
                 if let summary = snapshot.summary {

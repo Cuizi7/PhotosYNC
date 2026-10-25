@@ -66,6 +66,7 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
     private func discover(id: String, context: LibraryContext) async throws {
         let group = try await store.livePhotoGroup(context: context, contentIdentifier: id)
         if group?.deleted == true { return }
+        if try await store.requestLivePhotoReview(contentIdentifier: id, context: context) { return }
         let observations = try await store.livePhotoObservations(contentIdentifier: id, context: context)
         var available = [LivePhotoObservation](), files = [UUID](), hasNewMember = false
         for observation in observations {
@@ -343,6 +344,9 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
         case .readyToRetire:
             guard !paused, let target = op.targetID else { return false }
             if op.oldAssetIDs.isEmpty { try await store.completeLivePhotoWithoutRetirement(operationID: op.id); return true }
+            // History invalidation is temporary loss of proof, not permanent loss
+            // of protected information. Reinspect these exact candidates first.
+            if try await store.requestLivePhotoReview(assetIDs: op.oldAssetIDs + [target], context: op.context) { return false }
             let generation = try await photos.candidateSnapshot().generation
             let targetDescriptor = try await photos.livePhotoAssets(assetIDs: [target], context: op.context).first
             guard targetDescriptor?.isLivePhoto == true, targetDescriptor?.revision == op.verification?.revision else { throw PhotoKitGatewayError.libraryChanged }
@@ -470,6 +474,7 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
         guard let target = try await photos.livePhotoAssets(assetIDs: [targetID], context: op.context).first, target.isLivePhoto,
               target.resourceKinds.filter({ $0 == .image }).count == 1, target.resourceKinds.filter({ $0 == .video }).count == 1 else { throw PhotosRepresentationError.unavailable }
         try await store.enqueueLivePhotoAssets(context: op.context, assets: [target])
+        let reviewGeneration = try await store.livePhotoInventoryGeneration(context: op.context, assetID: targetID)
         let cached = try await store.livePhotoObservations(contentIdentifier: op.contentIdentifier, context: op.context)
         var observations = [LivePhotoObservation]()
         var byRole = [LivePhotoRole: LivePhotoResourceRef]()
@@ -504,7 +509,7 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
             guard !paused else { throw CancellationError() }
             let tickets = validities
             try await diagnostics.measureLivePhoto(.observationCommit, assetID: targetID) {
-                try await self.store.recordLivePhotoInventoryResult(context: op.context, assetID: targetID, revision: target.revision, observations: observations, retryPolicy: .automatic(nextRetryAt: self.wallNow().addingTimeInterval(60)),
+                try await self.store.recordLivePhotoInventoryResult(context: op.context, assetID: targetID, revision: target.revision, observations: observations, retryPolicy: .automatic(nextRetryAt: self.wallNow().addingTimeInterval(60)), expectedGeneration: reviewGeneration,
                     observationsAreCurrent: { try tickets.forEach { try $0.requireCurrent() }; return true })
             }
         }

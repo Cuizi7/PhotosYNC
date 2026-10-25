@@ -5,6 +5,25 @@ import CoreML
 @testable import PhotoSyncCore
 
 final class AdvancedRuntimeTests: XCTestCase {
+    func testPausedOrUnauthorizedVisualWorkKeepsItsTaskWithoutInventingFinishedWork() async throws {
+        for held in [false, true] {
+            for paused in [false, true] {
+                let f = try await fixture(taskCount: 1)
+                if held { await f.photos.failRepresentation(.unsupportedRepresentation(.decodedResourceLimit)) }
+                await f.runtime.tick(force: true); await f.runtime.waitForRound()
+                if paused { await f.runtime.pause() }
+                else { f.authorization.value = false; await f.runtime.tick() }
+                let state = await f.runtime.current()
+                let rows = SyncStatusPresentation(snapshot: state.snapshot).progressRows
+                XCTAssertEqual(rows.contains { $0.id == "visualIndex" }, held,
+                    "Pause/authorization must retain unfinished analysis, but must not create a task for a finished index")
+                if held { XCTAssertEqual(state.snapshot.indexActivity, .waiting) }
+                try await f.runtime.disable(f.sourceID)
+                let disabled = await f.runtime.current()
+                XCTAssertFalse(SyncStatusPresentation(snapshot: disabled.snapshot).progressRows.contains { $0.id == "visualIndex" })
+            }
+        }
+    }
     func testPeriodicTickResumesTransientStorageLockWithoutManualScan() async throws {
         let f = try await makeEngineFixture(sourceCount: 1)
         let runtime = SyncRuntime(store: f.store, engine: f.engine, now: { Date(timeIntervalSince1970: 1000) }, authorized: { true })
@@ -328,6 +347,33 @@ final class AdvancedRuntimeTests: XCTestCase {
             XCTAssertEqual(rows.compactMap { Int($0["timing.live_photo_inventory_item_wall.count"] ?? "") }.reduce(0, +), 35)
             await runtime.stop(); await runtime.waitForRound(); try FileManager.default.removeItem(at: f.root)
         }
+    }
+
+    func testUnavailableModelDoesNotSelfWakePendingScanWhileLivePhotosAdvance() async throws {
+        let f = try await inventoryFixture(count: 3), config = try p8Configuration(), model = P8Model()
+        let source = f.root.appendingPathComponent("source")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        _ = try await f.store.registerSource(url: source)
+        await model.setUnavailable(true)
+        let runtime = SyncRuntime(store: f.store, advancedFactory: { store, executor, directory, now, _ in
+            AdvancedRuntimeGraph(store: store, photos: f.photos, model: model, configuration: config, executor: executor,
+                budget: ImageWorkBudget(limits: config.resources), directory: directory, now: now)
+        }, livePhotoMetadata: InventoryMetadata(), now: { Date() }, authorized: { true })
+        addTeardownBlock { await runtime.stop(); await runtime.waitForRound(); try? FileManager.default.removeItem(at: f.root) }
+        try await runtime.prepareInjectedRuntime(); await runtime.tick(force: true)
+        let settled = expectation(description: "Model wait and independent LP work settle without self-waking")
+        let waiter = Task { await runtime.waitForRound(); settled.fulfill() }
+        await fulfillment(of: [settled], timeout: 2)
+        let preparations = await model.preparationCount
+        XCTAssertLessThanOrEqual(preparations, 2, "A pending source scan cannot spin the model/SQLite loop while its prerequisite is unavailable")
+        let summary = try await f.store.livePhotoInventorySummary(context: f.photos.context)
+        XCTAssertEqual(summary.identified, 3, "Model failure must not stop independent Live Photo identification")
+        // Keep a failing implementation bounded as well as the passing one.
+        if preparations > 2 { await runtime.stop(); await waiter.value; return }
+        await model.setUnavailable(false)
+        await runtime.tick(); await runtime.waitForRound()
+        let resumed = await runtime.current()
+        XCTAssertEqual(resumed.snapshot.latestScan.state, .completed, "Recovery must consume the retained source-scan request")
     }
 
     func testContinuousWorkerRechecksStopAuthorizationAndPhysicalAdmission() async throws {
@@ -976,11 +1022,16 @@ private actor TransientInventoryReads {
 
 private actor P8Model: ImageFingerprinting, ModelExecutionRecovering {
     private(set) var fingerprintCount = 0
+    private(set) var preparationCount = 0
+    private var unavailable = false
+    func setUnavailable(_ value: Bool) { unavailable = value }
     private var version: String?
     func enableFingerprinting(_ value: Bool, version: String) { self.version = value ? version : nil }
     private var recoveryGate: P8Gate?
     func setRecoveryGate(_ gate: P8Gate) { recoveryGate = gate }
     func prepareExecution(forceRetry: Bool) async throws {
+        preparationCount += 1
+        if unavailable { throw ModelExecutionUnavailable(detail: "injected physical model unavailable") }
         if let gate = recoveryGate { recoveryGate = nil; await gate.hold(); try Task.checkCancellation() }
     }
     func fingerprint(image: CGImage, orientation: CGImagePropertyOrientation) async throws -> Fingerprint {

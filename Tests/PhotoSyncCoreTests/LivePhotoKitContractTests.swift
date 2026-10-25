@@ -110,7 +110,7 @@ final class LivePhotoKitContractTests: XCTestCase {
         let refresh = try await f.store.livePhotoAssetsNeedingDescriptor(context: f.photos.context, now: Date(), limit: 8)
         XCTAssertEqual(summary.identified, 1)
         XCTAssertEqual(reads, 1)
-        XCTAssertEqual(refresh, ["asset-1"])
+        XCTAssertEqual(refresh.map(\.assetID), ["asset-1"])
         let journal = try f.store.photosContentChanges(context: f.photos.context, assetIDs: ["asset-0", "asset-1"])
         XCTAssertEqual(journal, ["asset-1"], "Content obligations still survive the neutral fast path")
     }

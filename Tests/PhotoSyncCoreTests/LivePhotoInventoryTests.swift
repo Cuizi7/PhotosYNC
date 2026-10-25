@@ -2,6 +2,77 @@ import XCTest
 @testable import PhotoSyncCore
 
 final class LivePhotoInventoryTests: XCTestCase {
+    func testMetadataOnlyReviewReportsProgressAcrossBoundedBatches() async throws {
+        let f = try await inventoryFixture(count: 3); defer { try? FileManager.default.removeItem(at: f.root) }
+        let task = LivePhotoInventoryCoordinator(store: f.store, photos: f.photos, metadata: InventoryMetadata(), batchSize: 2)
+        try await task.resumeInitialInventory()
+        for _ in 0..<3 { _ = try await task.processNextInventoryItem(now: Date()) }
+        try f.store.recordLivePhotoChanges(context: f.photos.context, changed: (0..<3).map { "asset-\($0)" }, deleted: [], deferCompleted: true)
+        let first = try await task.processNextInventoryItem(now: Date())
+        let second = try await task.processNextInventoryItem(now: Date())
+        let idle = try await task.processNextInventoryItem(now: Date())
+        XCTAssertTrue(first); XCTAssertTrue(second); XCTAssertFalse(idle)
+        let reads = await f.photos.resourceReads; XCTAssertEqual(reads, 3, "Descriptor batches must advance without rereading ordinary originals")
+    }
+    func testHistoricalOrdinaryThatIsNowNativeMustBeReinspectedAndGateCreation() async throws {
+        let f = try await inventoryFixture(count: 1)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let task = LivePhotoInventoryCoordinator(store: f.store, photos: f.photos, metadata: InventoryMetadata())
+        try await task.resumeInitialInventory(); _ = try await task.processNextInventoryItem(now: Date())
+        try f.store.recordLivePhotoChanges(context: f.photos.context, changed: ["asset-0"], deleted: [], deferCompleted: true)
+        var held = try await f.store.hasUnresolvedLivePhotoCandidates(context: f.photos.context); XCTAssertTrue(held)
+        let native = livePhotoAsset(context: f.photos.context, id: "asset-0", isLivePhoto: true)
+        await f.photos.replaceAsset(native)
+        let gate = InventoryReadGate(); await f.photos.holdNextRead(gate)
+        let work = Task { try await task.processNextInventoryItem(now: Date()) }
+        let entered = await engineEventually { await gate.entered }; XCTAssertTrue(entered)
+        held = try await f.store.hasUnresolvedLivePhotoCandidates(context: f.photos.context); XCTAssertTrue(held)
+        await gate.release(); _ = try await work.value
+        let reads = await f.photos.resourceReads; XCTAssertEqual(reads, 2)
+        let summary = try await task.summary(); XCTAssertEqual(summary.processed, 1)
+        // A native descriptor with only a negative inspection is still no proof of
+        // an absent complete target, regardless of the historical count.
+        held = try await f.store.hasUnresolvedLivePhotoCandidates(context: f.photos.context); XCTAssertTrue(held)
+    }
+
+    func testNewHistoryObligationRejectsOlderSameRevisionInspection() async throws {
+        let f = try await inventoryFixture(count: 1)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let task = LivePhotoInventoryCoordinator(store: f.store, photos: f.photos, metadata: InventoryMetadata())
+        try await task.resumeInitialInventory()
+        let item = livePhotoAsset(context: f.photos.context, id: "asset-0")
+        let oldGeneration = try await f.store.livePhotoInventoryGeneration(context: f.photos.context, assetID: item.assetID)
+        try f.store.recordLivePhotoChanges(context: f.photos.context, changed: [item.assetID], deleted: [], deferCompleted: true)
+        try await f.store.enqueueLivePhotoAssets(context: f.photos.context, assets: [item])
+        do {
+            try await f.store.recordLivePhotoInventoryResult(context: f.photos.context, assetID: item.assetID, revision: item.revision,
+                observations: [.init(resource: item.resources[0], inspection: .noIdentifier)], retryPolicy: .requiresAttention, expectedGeneration: oldGeneration)
+            XCTFail("Same descriptor/revision must not erase a newer history obligation")
+        } catch LivePhotoReadDeferred.resourceChanged { }
+        let summary = try await task.summary(); XCTAssertEqual(summary.processed, 0); XCTAssertEqual(summary.pending, 1)
+    }
+    func testHistoryKeepsCompletedCountAndDefersOrdinaryReinspectionUntilManualDemand() async throws {
+        let f = try await inventoryFixture(count: 1)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let task = LivePhotoInventoryCoordinator(store: f.store, photos: f.photos, metadata: InventoryMetadata())
+        try await task.resumeInitialInventory()
+        _ = try await task.processNextInventoryItem(now: Date())
+        try f.store.recordLivePhotoChanges(context: f.photos.context, changed: ["asset-0"], deleted: [], deferCompleted: true)
+        let stale = try await task.summary()
+        XCTAssertEqual(stale.processed, 1, "A history obligation cannot erase a completed inspection fact")
+        XCTAssertEqual(stale.identified, 0, "Historical completion is not current resource proof")
+        let advanced = try await task.processNextInventoryItem(now: Date())
+        XCTAssertTrue(advanced, "Metadata refresh is progress, without automatically rereading originals")
+        let reads = await f.photos.resourceReads; XCTAssertEqual(reads, 1)
+        let settled = try await task.summary(); XCTAssertEqual(settled.phase, .completed)
+        let ref = livePhotoAsset(context: f.photos.context, id: "asset-0").resources[0]
+        let current = try await f.store.livePhotoObservation(for: ref); XCTAssertNil(current)
+        let restarted = LivePhotoInventoryCoordinator(store: try SyncStore(url: f.db), photos: f.photos, metadata: InventoryMetadata())
+        try await restarted.retryAttention(now: Date())
+        let demanded = try await restarted.processNextInventoryItem(now: Date()); XCTAssertTrue(demanded)
+        let after = await f.photos.resourceReads; XCTAssertEqual(after, 2)
+        let done = try await restarted.summary(); XCTAssertEqual(done.processed, 1); XCTAssertEqual(done.identified, 1)
+    }
     func testFixedResourceLimitEndsNormallyAcrossManualRetryAndRestart() async throws {
         let f = try await inventoryFixture(count: 1)
         defer { try? FileManager.default.removeItem(at: f.root) }
@@ -67,7 +138,7 @@ final class LivePhotoInventoryTests: XCTestCase {
         let operationsBefore = try await f.store.loadLivePhotoOperationsForRecovery()
         // Seed the old persistent representation independently of the new result writer.
         try injectEngineSQL("""
-            UPDATE live_photo_inventory_item SET status='unresolved',next_retry_at=NULL;
+            UPDATE live_photo_inventory_item SET status='unresolved',next_retry_at=NULL,processed_once=0;
             UPDATE live_photo_inventory_item SET next_retry_at=1000 WHERE asset_id='cap-retry';
             UPDATE live_photo_inventory_item SET revision='newer' WHERE asset_id='stale';
             UPDATE live_photo_observation SET current=0 WHERE asset_id='inactive';
@@ -684,7 +755,7 @@ final class LivePhotoInventoryTests: XCTestCase {
             XCTFail("Stale read consumed newer change")
         } catch { }
         let pending = try await f.store.livePhotoAssetsNeedingDescriptor(context: context, now: Date(), limit: 2)
-        XCTAssertEqual(pending, ["asset-0"])
+        XCTAssertEqual(pending.map(\.assetID), ["asset-0"])
     }
 
     func testCompletedTaskConsumesNewCatalogAssetsWithoutFullRescan() async throws {
@@ -796,6 +867,7 @@ actor FixtureLivePhotoGateway: LivePhotoPhotosGateway {
     func retireLivePhotoComponents(assetIDs: [String], expectedGeneration: Int, beforeMutation: @escaping @Sendable () throws -> Bool) async throws { throw PhotosRepresentationError.unavailable }
     func setUnavailable(_ id: String?) { unavailable = id }
     func appendAsset(_ descriptor: LivePhotoAssetDescriptor) { assets.append(descriptor) }
+    func replaceAsset(_ descriptor: LivePhotoAssetDescriptor) { assets.removeAll { $0.assetID == descriptor.assetID }; assets.append(descriptor) }
     func addDuringCatalog(_ descriptor: LivePhotoAssetDescriptor) { injected = descriptor }
     func candidateSnapshot() async throws -> PhotosCandidateSnapshot { if let gate = snapshotGate { snapshotGate = nil; await gate.hold() }; return .init(generation: generation, candidates: []) }
     func livePhotoLibraryContext() async throws -> LibraryContext { contextReads += 1; return context }

@@ -2,6 +2,41 @@ import XCTest
 @testable import PhotoSyncCore
 
 final class LivePhotoCoordinatorTests: XCTestCase {
+    func testRetirementWaitsForStaleEvidenceAndResumesAfterDemandReview() async throws {
+        let f = try await completionFixture(photosOnly: true); defer { try? FileManager.default.removeItem(at: f.root) }
+        let completion = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
+        _ = try await completion.advanceNext(now: Date()); _ = try await completion.advanceNext(now: Date())
+        try f.store.recordLivePhotoChanges(context: f.photos.context, changed: ["old-photo"], deleted: [], deferCompleted: true)
+        _ = try await completion.advanceNext(now: Date())
+        let pending = try await f.store.loadLivePhotoOperationsForRecovery()
+        XCTAssertEqual(pending.first?.stage, .readyToRetire)
+        XCTAssertNotEqual(pending.first?.deferralReason, .protectedInformation, "Temporary stale evidence is not a permanent preservation failure")
+        let inventory = LivePhotoInventoryCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
+        for _ in 0..<3 { _ = try await inventory.processNextInventoryItem(now: Date()) }
+        for _ in 0..<5 { _ = try await completion.advanceNext(now: Date()) }
+        let old = try await f.photos.livePhotoAssets(assetIDs: ["old-photo", "old-motion"], context: f.photos.context)
+        XCTAssertTrue(old.isEmpty, "Fresh evidence should allow the original exact retirement checks to finish")
+    }
+    func testNewPartnerRechecksHistoricalPhotoBeforePairing() async throws {
+        let f = try await completionFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let item = livePhotoAsset(context: f.photos.context, id: "old-photo")
+        await f.photos.add(item)
+        try await f.store.enqueueLivePhotoAssets(context: f.photos.context, assets: [item])
+        try await f.store.recordLivePhotoInventoryResult(context: f.photos.context, assetID: item.assetID, revision: item.revision,
+            observations: [.init(resource: item.resources[0], inspection: .identified(.init(contentIdentifier: "pair", role: .photo)))], retryPolicy: .requiresAttention)
+        try await completeEmptyInventory(f.store, f.photos.context)
+        try f.store.recordLivePhotoChanges(context: f.photos.context, changed: [item.assetID], deleted: [], deferCompleted: true)
+        let inventory = LivePhotoInventoryCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
+        let refreshOnly = try await inventory.processNextInventoryItem(now: Date()); XCTAssertTrue(refreshOnly)
+        let c = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata(), sourceAdmission: { _ in true })
+        try await c.observeDirectory(sourceID: f.sourceID, relativeDirectory: "", fileIDs: [f.first, f.second])
+        let before = await f.photos.creates; XCTAssertEqual(before, 0)
+        let current = try await f.store.livePhotoObservation(for: item.resources[0]); XCTAssertNil(current)
+        let rechecked = try await inventory.processNextInventoryItem(now: Date()); XCTAssertTrue(rechecked)
+        for _ in 0..<6 { _ = try await c.advanceNext(now: Date()) }
+        let creates = await f.photos.creates, inputs = await f.photos.inputs
+        XCTAssertEqual(creates, 1); XCTAssertTrue(inputs.contains("old-photo"))
+    }
     func testVerifiedReplacementClosesHistoricalBlockedAttemptWithoutAnotherMutation() async throws {
         for historical in [false, true] {
             let f = try await completionFixture(photosOnly: true)

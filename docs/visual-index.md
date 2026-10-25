@@ -29,6 +29,7 @@
 ## 执行与预算
 
 - Apple Silicon 优先 CPU+ANE，仅 CPU+GPU 降级；Intel 用 CPU+GPU。每个新模型实例先通过四个固定数值自检，不选 CPU-only 兜底；请求计算单元不等于证明实际硬件执行。不可用时自动重试间隔至少 60 秒，手动扫描/恢复有显式例外。
+- 编译缓存必须实际加载成功才能命中。损坏时每次有界重建并独立发布，保留已有读者使用的旧目录；并发准备互斥。配置/数值自检失败不当作缓存损坏反复重建。
 - 图片解码/预处理共享峰值预算默认 **2 GiB**，设置可调；不是进程 RSS 上限。提高上限待旧物理工作释放后重新开放此前解码超限项；降低不撤销已占用资源。模型与系统缓存额外占用。
 - Photos 编码临时文件上限 **512 MiB**、磁盘保留 **128 MiB**，实际消费者结束后才释放。确定解码超限停止同版本自动重读；提高预算、手动扫描或精确输入变化可重开。
 - 模型随包通过 Git LFS 固定，不在 App 运行时下载。来源、转换和许可见 [model-provenance.json](../Sources/PhotoSyncCore/Resources/AdvancedDedup/model-provenance.json) 与 [SSCD 许可证](../Sources/PhotoSyncCore/Resources/AdvancedDedup/LICENSE-SSCD.txt)。

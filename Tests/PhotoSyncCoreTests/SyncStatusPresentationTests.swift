@@ -2,6 +2,16 @@ import XCTest
 @testable import PhotoSyncCore
 
 final class SyncStatusPresentationTests: XCTestCase {
+    func testIdleProducerDoesNotReopenTaskFromAnOlderProgressPublication() {
+        for activity in [IndexActivity.idle, .maintaining] {
+            var snapshot = EngineSnapshot()
+            snapshot.indexActivity = activity
+            snapshot.indexProgress = .init(state: .updating, totalsKnown: true, totalAssets: 10, readyAssets: 10,
+                totalRepresentations: 10, readyRepresentations: 10, excludedAssets: 0, issue: nil)
+            XCTAssertFalse(SyncStatusPresentation(snapshot: snapshot).progressRows.contains { $0.id == "visualIndex" },
+                "A stale progress counter cannot reintroduce a task the producer says is absent")
+        }
+    }
     func testActiveLivePhotoTaskExplainsConcurrentAttentionInsteadOfGenericPurpose() throws {
         for inventoryHold in [true, false] {
             var s = EngineSnapshot()
@@ -148,6 +158,7 @@ final class SyncStatusPresentationTests: XCTestCase {
     func testReadyPublicationWithHeldAssetsStillNeedsAttention() {
         let id = UUID(); var s = EngineSnapshot()
         s.summary = .init(imported: 1); s.latestScan = .init(state: .completed)
+        s.indexActivity = .waiting
         s.indexProgress = .init(state: .ready, totalsKnown: true, totalAssets: 10, readyAssets: 7, totalRepresentations: 10, readyRepresentations: 7, readErrorRepresentations: 3, excludedAssets: 0, issue: nil, requiresAttentionAssets: 3)
         let p = SyncStatusPresentation(snapshot: s)
         XCTAssertEqual(p.globalStatus(enabledSourceIDs: [id], authorized: true, hasBlockingError: false), .error)

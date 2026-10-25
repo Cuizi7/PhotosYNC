@@ -763,6 +763,7 @@ final class AppViewTests: XCTestCase {
                 totalAssets: 0, readyAssets: 0, totalRepresentations: 999,
                 readyRepresentations: 888, excludedAssets: 2, issue: state == .waiting ? "正在等待 iCloud 图像，连接恢复后自动继续" : nil)
             snapshot.isPaused = true
+            snapshot.indexActivity = state == .ready ? .idle : .waiting
             _ = try measure(SyncDetailsContent(snapshot: snapshot), width: 300, minimumHeight: 0) { host in
                 let text = try self.allScrolledText(in: host)
                 XCTAssertEqual(text.contains("视觉索引"), state != .ready, text)
@@ -780,9 +781,22 @@ final class AppViewTests: XCTestCase {
         }
     }
 
+    func testAnalysisDetailsDoNotRecreateAnIdleTaskFromOldProgress() throws {
+        for activity in [IndexActivity.idle, .maintaining] {
+            var snapshot = EngineSnapshot()
+            snapshot.indexActivity = activity
+            snapshot.indexProgress = .init(state: .updating, totalsKnown: true, totalAssets: 10, readyAssets: 10,
+                totalRepresentations: 10, readyRepresentations: 10, excludedAssets: 0, issue: nil)
+            _ = try measure(SyncDetailsContent(snapshot: snapshot), width: 300, minimumHeight: 0) { host in
+                XCTAssertFalse(try self.allScrolledText(in: host).contains("视觉索引"))
+            }
+        }
+    }
+
     func testReaderCapacityAndStalledWaitingAreVisibleInNativeDetails() throws {
         for issue in ["正在等待图像读取资源，稍后自动继续。", "正在等待系统结束图像读取，完成后自动继续。"] {
             var snapshot = EngineSnapshot()
+            snapshot.indexActivity = .waiting
             snapshot.indexProgress = IndexProgress(state: .waiting, totalsKnown: true, totalAssets: 40,
                 readyAssets: 16, totalRepresentations: 40, readyRepresentations: 16, excludedAssets: 0, issue: issue)
             _ = try measure(SyncDetailsContent(snapshot: snapshot), width: 300, minimumHeight: 0) { host in

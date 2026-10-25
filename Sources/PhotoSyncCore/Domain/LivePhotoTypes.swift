@@ -199,14 +199,16 @@ public struct LivePhotoInventorySummary: Equatable, Sendable {
     public var requiresAttention: Int
     public var resourceLimited: Int
     public var skipped: Int
-    /// A policy skip is processed work, never proof of absent pairing metadata.
-    public var processed: Int { identified + skipped }
+    /// Monotonic per-item completion facts are distinct from current resource proof.
+    public var previouslyProcessed: Int?
+    public var processed: Int { previouslyProcessed ?? (identified + skipped) }
     public var nextRetryAt: Date?
     public var completedAt: Date?
-    public init(phase: LivePhotoInventoryPhase = .enumerating, inventoried: Int = 0, identified: Int = 0, unresolved: Int = 0, pending: Int = 0, retryWaiting: Int = 0, requiresAttention: Int = 0, nextRetryAt: Date? = nil, completedAt: Date? = nil, resourceLimited: Int = 0, skipped: Int = 0) {
+    public init(phase: LivePhotoInventoryPhase = .enumerating, inventoried: Int = 0, identified: Int = 0, unresolved: Int = 0, pending: Int = 0, retryWaiting: Int = 0, requiresAttention: Int = 0, nextRetryAt: Date? = nil, completedAt: Date? = nil, resourceLimited: Int = 0, skipped: Int = 0, previouslyProcessed: Int? = nil) {
         self.pending = pending; self.retryWaiting = retryWaiting; self.requiresAttention = requiresAttention; self.nextRetryAt = nextRetryAt
         self.resourceLimited = resourceLimited
         self.skipped = skipped
+        self.previouslyProcessed = previouslyProcessed
         self.phase = phase; self.inventoried = inventoried; self.identified = identified; self.unresolved = unresolved; self.completedAt = completedAt
     }
 }
@@ -234,7 +236,11 @@ public struct LivePhotoAssetPage: Sendable {
     }
 }
 
-public enum IndexActivity: Equatable, Sendable { case idle, working, queued, waiting }
+public enum IndexActivity: Equatable, Sendable {
+    case idle, working, queued, waiting
+    /// Catalog/publication maintenance with no pending image analysis.
+    case maintaining
+}
 public enum SourceActivity: Equatable, Sendable { case scanning, submitting, waiting }
 public enum LivePhotoActivityKind: Equatable, Sendable { case identification, completion }
 public enum LivePhotoActivity: Equatable, Sendable {
