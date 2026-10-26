@@ -3,6 +3,141 @@ import Photos
 @testable import PhotoSyncCore
 
 final class LivePhotoKitContractTests: XCTestCase {
+    func testOrdinaryOwnImportDoesNotRepeatSourceIdentification() async throws {
+        for mode in ["negative", "positive", "long-video", "frozen-source", "reopen", "insert-before-success", "insert-after-success", "history-insert"] {
+            try await assertOwnImportScenario(mode, reuse: true)
+        }
+    }
+    func testOwnedPendingPlaceholderDoesNotRaceInventoryRead() async throws {
+        try await assertOwnImportScenario("insert-while-reading", reuse: true)
+    }
+    func testCatalogCatchupPreservesOwnPureInsertion() async throws {
+        try await assertOwnImportScenario("catalog-catchup", reuse: true)
+    }
+    func testOwnImportCannotHideChangesOrUnconfirmedResults() async throws {
+        for mode in ["changed-before-success", "deleted-before-success", "unknown-before-success", "history-reset", "history-update", "unconfirmed", "reopen-unconfirmed", "unknown-after-placeholder", "checkpoint-only", "revision-changed", "native", "ambiguous", "wrong-epoch", "missing", "unresolved", "stamp-mismatch"] {
+            try await assertOwnImportScenario(mode, reuse: false)
+        }
+    }
+    private func assertOwnImportScenario(_ mode: String, reuse: Bool) async throws {
+        let f = try await contractFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let db = f.root.appendingPathComponent("own.sqlite"), store = try SyncStore(url: db)
+        let source = try await store.registerSource(url: f.root), stamp = FileStamp(size: 1, modifiedNanoseconds: 1)
+        let kind: MediaKind = mode == "long-video" ? .video : .image
+        let metadata = MediaMetadata(filename: "fixture", kind: kind, captureSecond: nil, rawCaptureTime: nil, make: nil, model: nil, width: nil, height: nil, duration: kind == .video ? 20 : nil)
+        let file = SourceFile(sourceID: source, relativePath: "photo.jpg", url: f.photo, stamp: stamp, metadata: metadata)
+        let id = try await store.save(file, decision: .importNew), attempt = UUID()
+        let ref = LivePhotoResourceRef.source(fileID: id, stamp: stamp)
+        let inspection: LivePhotoInspection = mode == "unresolved" ? .unresolved("synthetic") : mode == "long-video" ? .excludedByDuration : ["positive", "frozen-source"].contains(mode) ? .identified(.init(contentIdentifier: "own-pair", role: .photo)) : .noIdentifier
+        if mode != "missing" {
+            try await store.saveLivePhotoObservation(.init(resource: mode == "stamp-mismatch" ? .source(fileID: id, stamp: .init(size: 2, modifiedNanoseconds: 2)) : ref, inspection: inspection))
+        }
+        f.gateway.attachIndexStore(store)
+        let context = try await f.gateway.livePhotoLibraryContext()
+        try await store.ensureLivePhotoInventory(context: context)
+        try await store.beginAttempt(fileID: id, attemptID: attempt)
+        if mode == "frozen-source" { try await store.saveLivePhotoObservation(.init(resource: ref, inspection: .noIdentifier)) }
+        let created: String
+        if mode == "checkpoint-only" {
+            created = "created"
+            try store.checkpointPlaceholder(fileID: id, attemptID: attempt, identifier: created)
+        } else if mode == "unknown-after-placeholder" {
+            f.lifecycle.failureAfterPlaceholder = PhotoKitGatewayError.resultUnknown("synthetic")
+            do {
+                _ = try await f.gateway.create(fileURL: f.photo, kind: kind, expectedGeneration: f.generation) {
+                    try store.checkpointPlaceholder(fileID: id, attemptID: attempt, identifier: $0)
+                }
+                XCTFail("Expected unknown submission result")
+            } catch { XCTAssertEqual((error as? PhotoKitGatewayError)?.recoveryEvidence, .unknown) }
+            created = "created"
+        } else {
+            created = try await f.gateway.create(fileURL: f.photo, kind: kind, expectedGeneration: f.generation) {
+                try store.checkpointPlaceholder(fileID: id, attemptID: attempt, identifier: $0)
+            }
+        }
+        let asset = livePhotoAsset(context: context, id: created, kind: kind)
+        if mode == "insert-before-success" || mode == "insert-while-reading" {
+            f.lifecycle.nextChange = .incremental(removedAssetIDs: [], insertedAssets: [.init(identifier: created, candidates: [cloudCandidate(created)])], changedAssets: [])
+            f.gateway.recordLibraryChangeForTesting(); _ = try await f.gateway.candidateSnapshot()
+            try await store.enqueueLivePhotoAssets(context: context, assets: [asset])
+            let summary = try await store.livePhotoInventorySummary(context: context)
+            XCTAssertEqual(summary.previouslyProcessed, 0, "A placeholder is not success")
+        }
+        if mode == "changed-before-success" { try store.recordLivePhotoChanges(context: context, changed: [created], deleted: []) }
+        if mode == "deleted-before-success" { try store.recordLivePhotoChanges(context: context, changed: [], deleted: [created]) }
+        if mode == "unknown-before-success" { f.gateway.invalidateObservationContinuity() }
+        if mode == "history-reset" { try store.rebaseLivePhotoHistory(context: context, expectedVersion: 0, baseline: Data([1])) }
+        if mode == "insert-while-reading" {
+            let reader = FixtureLivePhotoGateway(context: context, assets: [asset], root: f.root)
+            let inventory = LivePhotoInventoryCoordinator(store: store, photos: reader, metadata: InventoryMetadata())
+            try await inventory.resumeInitialInventory()
+            let gate = InventoryReadGate(), finished = OwnImportWorkerProbe()
+            await reader.holdNextRead(gate)
+            let task = Task { let value = try await inventory.processNextInventoryItem(now: Date()); await finished.finish(); return value }
+            let startedOrFinished = await engineEventually { let entered = await gate.entered, done = await finished.done; return entered || done }
+            XCTAssertTrue(startedOrFinished)
+            try await store.markImported(fileID: id, attemptID: attempt, identifier: created)
+            await gate.release(); _ = try await task.value
+            let reads = await reader.resourceReads
+            XCTAssertEqual(reads, 0, "An owned pending placeholder must wait locally for the success checkpoint")
+        }
+        let unconfirmed = ["unconfirmed", "reopen-unconfirmed", "unknown-after-placeholder"].contains(mode)
+        if !unconfirmed && mode != "insert-while-reading" { try await store.markImported(fileID: id, attemptID: attempt, identifier: created) }
+        if mode == "insert-after-success" {
+            try await store.enqueueLivePhotoAssets(context: context, assets: [asset])
+            f.lifecycle.nextChange = .incremental(removedAssetIDs: [], insertedAssets: [.init(identifier: created, candidates: [cloudCandidate(created)])], changedAssets: [])
+            f.gateway.recordLibraryChangeForTesting(); _ = try await f.gateway.candidateSnapshot()
+        }
+        if mode == "history-insert" || mode == "history-update" {
+            _ = try store.consumeLivePhotoHistoryRecord(context: context, expectedVersion: 0, token: Data([1]), changed: [created], deleted: [], inserted: mode == "history-insert" ? [created] : [])
+        }
+        if mode == "frozen-source" {
+            XCTAssertEqual(try engineSQLInteger("SELECT COUNT(*) FROM live_photo_import_receipt WHERE content_identifier='own-pair' AND confirmed=1", at: db), 1)
+        }
+        let currentStore = mode == "reopen" || mode == "reopen-unconfirmed" ? try SyncStore(url: db) : store
+        var current = asset
+        if mode == "revision-changed" {
+            try await store.enqueueLivePhotoAssets(context: context, assets: [asset])
+            current = livePhotoAsset(context: context, id: created, revision: "r2")
+        } else if mode == "native" { current = livePhotoAsset(context: context, id: created, isLivePhoto: true) }
+        else if mode == "wrong-epoch" { current = livePhotoAsset(context: .init(id: context.id, epoch: context.epoch + 1), id: created) }
+        else if mode == "ambiguous" { current = .init(context: context, assetID: created, revision: "r1", isLivePhoto: false, mediaKind: .image, resources: asset.resources + [.photos(contextID: context.id, assetID: created, resourceKey: "extra", revision: "r1")]) }
+        try await currentStore.enqueueLivePhotoAssets(context: context, assets: [current])
+        if mode == "unconfirmed" {
+            let external = livePhotoAsset(context: context, id: "external")
+            try await currentStore.enqueueLivePhotoAssets(context: context, assets: [external])
+            let next = try await currentStore.nextLivePhotoInventoryItem(context: context, now: Date())
+            XCTAssertEqual(next?.assetID, external.assetID, "A pending own submission holds only its exact asset")
+        } else if mode == "reopen-unconfirmed" || mode == "unknown-after-placeholder" {
+            let next = try await currentStore.nextLivePhotoInventoryItem(context: context, now: Date())
+            XCTAssertEqual(next?.assetID, created, "Unknown or restarted attempts cannot leave an inventory hold")
+            try await currentStore.markImported(fileID: id, attemptID: attempt, identifier: created)
+        }
+        XCTAssertEqual(try engineSQLInteger("SELECT COUNT(*) FROM live_photo_inventory_item WHERE status='sourceKnown'", at: db), reuse ? 1 : 0, mode)
+        let rawEvidence = try await currentStore.livePhotoObservation(for: asset.resources[0])
+        XCTAssertNil(rawEvidence, "A source receipt cannot be raw Photos evidence")
+        if reuse {
+            let reader = FixtureLivePhotoGateway(context: context, assets: [asset], root: f.root)
+            let inventory = LivePhotoInventoryCoordinator(store: currentStore, photos: reader, metadata: InventoryMetadata())
+            if mode == "catalog-catchup" {
+                let gate = InventoryReadGate()
+                await reader.useCatalogJournal(f.gateway); await reader.holdCatalog(gate, visual: false)
+                let enumeration = Task { try await inventory.resumeInitialInventory() }
+                let entered = await engineEventually { await gate.entered }; XCTAssertTrue(entered)
+                f.lifecycle.nextChange = .incremental(removedAssetIDs: [], insertedAssets: [.init(identifier: created, candidates: [cloudCandidate(created)])], changedAssets: [])
+                f.gateway.recordLibraryChangeForTesting(); _ = try await f.gateway.candidateSnapshot()
+                await reader.advanceGeneration(); await gate.release(); try await enumeration.value
+            } else { try await inventory.resumeInitialInventory() }
+            _ = try await inventory.processNextInventoryItem(now: Date())
+            let reads = await reader.resourceReads, summary = try await inventory.summary()
+            XCTAssertEqual(reads, 0, mode); XCTAssertEqual(summary.previouslyProcessed, 1, mode)
+        }
+        if !unconfirmed {
+            let success = try await currentStore.successIdentifier(of: id)
+            XCTAssertEqual(success, created, "A rejected shortcut must not erase confirmed import success")
+        }
+    }
+
     func testCompletedInventoryBytesSurviveClassificationTimeoutAndAreReused() async throws {
         try await assertRetainedReadAfterClassification("neutral")
     }
@@ -526,6 +661,11 @@ final class LivePhotoKitContractTests: XCTestCase {
     }
 }
 
+private actor OwnImportWorkerProbe {
+    var done = false
+    func finish() { done = true }
+}
+
 private final class LivePhotoDiagnosticRows: @unchecked Sendable {
     private let lock = NSLock()
     private var rows = [[String: String]]()
@@ -568,6 +708,7 @@ final class LivePhotoKitLifecycle: PhotoKitLifecycle, @unchecked Sendable {
     var entered: XCTestExpectation?
     var gate: DirectoryTestGate?
     var failure: Error?
+    var failureAfterPlaceholder: Error?
     var access: PhotoKitAccess = .authorized
     var initialAssets: [PhotoKitCandidateAsset] = []
     var nextChange: PhotoKitCandidateIndexChange = .reload
@@ -597,6 +738,7 @@ final class LivePhotoKitLifecycle: PhotoKitLifecycle, @unchecked Sendable {
         if let failure { throw failure }
         if case .retireComponents = command { return .retired }
         do { try onPlaceholder("created") } catch { return .checkpointFailed }
+        if let failureAfterPlaceholder { throw failureAfterPlaceholder }
         return .committed(identifier: "created")
     }
 }

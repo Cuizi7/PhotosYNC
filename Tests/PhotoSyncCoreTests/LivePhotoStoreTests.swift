@@ -2,6 +2,78 @@ import XCTest
 @testable import PhotoSyncCore
 
 final class LivePhotoStoreTests: XCTestCase {
+    func testOwnSubmissionHoldSurvivesAResultTransactionRollback() async throws {
+        for success in [false, true] {
+            let f = try await makeLivePhotoStoreFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+            let file = try await f.store.sourceFile(id: f.first), attempt = UUID()
+            let ref = LivePhotoResourceRef.source(fileID: f.first, stamp: try XCTUnwrap(file).file.stamp)
+            try await f.store.saveLivePhotoObservation(.init(resource: ref, inspection: .noIdentifier))
+            try await f.store.beginAttempt(fileID: f.first, attemptID: attempt)
+            try f.store.checkpointPlaceholder(fileID: f.first, attemptID: attempt, identifier: "created")
+            try f.store.bindOwnImportPlaceholder("created", context: f.context, submissionID: UUID())
+            try await f.store.enqueueLivePhotoAssets(context: f.context, assets: [livePhotoAsset(context: f.context, id: "created")])
+            _ = try await f.store.beginIndexReconciliation(context: f.context, photosGeneration: 0, fingerprintVersion: "synthetic")
+            try injectEngineSQL("CREATE TRIGGER reject_result BEFORE UPDATE OF local_revision ON dedup_index_state BEGIN SELECT RAISE(ABORT,'synthetic rollback'); END", at: f.db)
+            do {
+                if success { try await f.store.markImported(fileID: f.first, attemptID: attempt, identifier: "created") }
+                else { try await f.store.recordRetry(fileID: f.first, attemptID: attempt, nextRetry: Date(), error: "synthetic", definitelyNotCommitted: false) }
+                XCTFail("Expected injected transaction rollback")
+            } catch { }
+            let next = try await f.store.nextLivePhotoInventoryItem(context: f.context, now: Date())
+            XCTAssertNil(next, "A rolled-back result cannot release its in-memory ownership")
+            try injectEngineSQL("DROP TRIGGER reject_result", at: f.db)
+            try await f.store.markImported(fileID: f.first, attemptID: attempt, identifier: "created")
+            let confirmed = try await f.store.successIdentifier(of: f.first); XCTAssertEqual(confirmed, "created")
+        }
+    }
+
+    func testCatalogJournalDoesNotTurnUpdatesBackIntoPureInsertions() async throws {
+        let f = try await makeLivePhotoStoreFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = UUID()
+        try f.store.recordPhotosChanges(context: f.context, runID: run, generation: 1, changed: ["asset"], deleted: [], content: [], batchSize: 1, inserted: ["asset"])
+        let inserted = try f.store.photosCatalogChanges(context: f.context, runID: run, afterGeneration: 0, throughGeneration: 1, afterAssetID: nil, limit: 8)
+        XCTAssertEqual(inserted.insertedAssetIDs, ["asset"])
+        try f.store.recordPhotosChanges(context: f.context, runID: run, generation: 2, changed: ["asset"], deleted: [], content: [], batchSize: 1)
+        try f.store.recordPhotosChanges(context: f.context, runID: run, generation: 3, changed: ["asset"], deleted: [], content: [], batchSize: 1, inserted: ["asset"])
+        let updated = try f.store.photosCatalogChanges(context: f.context, runID: run, afterGeneration: 0, throughGeneration: 3, afterAssetID: nil, limit: 8)
+        XCTAssertTrue(updated.insertedAssetIDs.isEmpty)
+        try f.store.recordPhotosChanges(context: f.context, runID: run, generation: 4, changed: [], deleted: ["asset"], content: [], batchSize: 1)
+        let deleted = try f.store.photosCatalogChanges(context: f.context, runID: run, afterGeneration: 0, throughGeneration: 4, afterAssetID: nil, limit: 8)
+        XCTAssertEqual(deleted.deletedAssetIDs, ["asset"]); XCTAssertTrue(deleted.insertedAssetIDs.isEmpty)
+    }
+
+    func testLatePlaceholderBindingCannotEraseChangeOrDeletion() async throws {
+        for mode in ["changed", "deleted", "unknown"] {
+            let f = try await makeLivePhotoStoreFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+            let file = try await f.store.sourceFile(id: f.first)
+            let ref = LivePhotoResourceRef.source(fileID: f.first, stamp: try XCTUnwrap(file).file.stamp)
+            try await f.store.saveLivePhotoObservation(.init(resource: ref, inspection: .noIdentifier))
+            let attempt = UUID(), asset = livePhotoAsset(context: f.context, id: "created")
+            try await f.store.beginAttempt(fileID: f.first, attemptID: attempt)
+            try f.store.checkpointPlaceholder(fileID: f.first, attemptID: attempt, identifier: asset.assetID)
+            if mode == "unknown" { try f.store.invalidateOwnImportReceipts(context: f.context) }
+            else { try f.store.recordLivePhotoChanges(context: f.context, changed: mode == "changed" ? [asset.assetID] : [], deleted: mode == "deleted" ? [asset.assetID] : []) }
+            try f.store.bindOwnImportPlaceholder(asset.assetID, context: f.context)
+            try await f.store.markImported(fileID: f.first, attemptID: attempt, identifier: asset.assetID)
+            try await f.store.enqueueLivePhotoAssets(context: f.context, assets: [asset])
+            XCTAssertEqual(try engineSQLInteger("SELECT COUNT(*) FROM live_photo_inventory_item WHERE status='sourceKnown'", at: f.db), 0, mode)
+            let success = try await f.store.successIdentifier(of: f.first); XCTAssertEqual(success, asset.assetID)
+        }
+    }
+    func testV13ReceiptMigrationIsAtomicAndDoesNotInventBindings() throws {
+        let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
+        let db = root.appendingPathComponent("old.sqlite")
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Fixtures/SchemaHistory/v13.sql")
+        try injectEngineSQL(String(contentsOf: fixture, encoding: .utf8), at: db)
+        try injectEngineSQL("CREATE TABLE live_photo_import_receipt(collision TEXT)", at: db)
+        XCTAssertThrowsError(try SyncStore(url: db))
+        XCTAssertEqual(try engineSQLInteger("PRAGMA user_version", at: db), 13)
+        try injectEngineSQL("DROP TABLE live_photo_import_receipt", at: db)
+        _ = try SyncStore(url: db)
+        XCTAssertEqual(try engineSQLInteger("PRAGMA user_version", at: db), 14)
+        XCTAssertEqual(try engineSQLInteger("SELECT COUNT(*) FROM live_photo_import_receipt", at: db), 0)
+    }
+
     func testHistoryReceiptIsAtomicAndRejectsAStaleConsumerAfterReopen() async throws {
         let f = try await inventoryFixture(count: 2)
         defer { try? FileManager.default.removeItem(at: f.root) }
@@ -261,15 +333,15 @@ final class LivePhotoStoreTests: XCTestCase {
         let migrated = try SyncStore(url: db)
         let success = try await migrated.successIdentifier(of: id)
         XCTAssertEqual(success, "retained")
-        XCTAssertEqual(try engineSQLInteger("PRAGMA user_version", at: db), 13)
+        XCTAssertEqual(try engineSQLInteger("PRAGMA user_version", at: db), 14)
     }
 
     func testMigrationRetainsSuccessAndRejectsFutureVersion() async throws {
         let f = try await makeLivePhotoStoreFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
-        XCTAssertEqual(try engineSQLInteger("PRAGMA user_version", at: f.db), 13)
-        try injectEngineSQL("PRAGMA user_version = 14", at: f.db)
-        XCTAssertThrowsError(try SyncStore(url: f.db))
         XCTAssertEqual(try engineSQLInteger("PRAGMA user_version", at: f.db), 14)
+        try injectEngineSQL("PRAGMA user_version = 15", at: f.db)
+        XCTAssertThrowsError(try SyncStore(url: f.db))
+        XCTAssertEqual(try engineSQLInteger("PRAGMA user_version", at: f.db), 15)
     }
 }
 

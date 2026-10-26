@@ -7,6 +7,26 @@ import Darwin
 @testable import PhotoSyncCore
 
 final class PhotosRepresentationTests: XCTestCase {
+    func testChangeChannelReportsOnlyTheInitiatingFullFallbackCause() async {
+        for cause in ["no-subscriber", "buffer-overflow", "invalid-delta", "durable-batch"] {
+            let reported = expectation(description: cause)
+            reported.assertForOverFulfill = true
+            let channel = PhotosIndexChangeChannel(capacity: 1) { reason in
+                XCTAssertEqual(reason, cause); reported.fulfill()
+            }
+            let context = LibraryContext(id: UUID(), epoch: 0)
+            let event = PhotosIndexChange.incremental(.init(context: context, fromGeneration: 0,
+                toGeneration: cause == "invalid-delta" ? 0 : 1, changedAssetIDs: [], deletedAssetIDs: []))
+            let stream = cause == "buffer-overflow" ? channel.stream() : nil
+            withExtendedLifetime(stream) {
+                if cause == "durable-batch" { channel.send(.fullReconcileRequired, reason: cause) }
+                else { channel.send(event); channel.send(event) }
+                channel.send(.fullReconcileRequired)
+            }
+            await fulfillment(of: [reported], timeout: 1)
+        }
+    }
+
     func testChangingImageBudgetDoesNotReleaseExistingPhysicalOwnership() async throws {
         let budget = ImageWorkBudget(maxImages: 2, maxBytes: 128)
         let old = try await budget.acquireMaximum()

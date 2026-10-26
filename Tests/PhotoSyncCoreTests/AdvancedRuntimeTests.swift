@@ -349,6 +349,34 @@ final class AdvancedRuntimeTests: XCTestCase {
         }
     }
 
+    func testFailedExplicitCatalogWaitsForNextWakeWhileLivePhotosAdvance() async throws {
+        let f = try await inventoryFixture(count: 3), config = try p8Configuration(), clock = P12Clock()
+        let source = f.root.appendingPathComponent("source")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        _ = try await f.store.registerSource(url: source)
+        let runtime = SyncRuntime(store: f.store, advancedFactory: { store, executor, directory, now, _ in
+            AdvancedRuntimeGraph(store: store, photos: f.photos, model: P8Model(), configuration: config,
+                executor: executor, budget: ImageWorkBudget(limits: config.resources), directory: directory, now: now)
+        }, livePhotoMetadata: InventoryMetadata(), now: { clock.value }, authorized: { true })
+        addTeardownBlock { await runtime.stop(); await runtime.waitForRound(); try? FileManager.default.removeItem(at: f.root) }
+        try await runtime.prepareInjectedRuntime()
+        await runtime.tick(force: true); await runtime.waitForRound()
+        let extra = livePhotoAsset(context: f.photos.context, id: "new-after-start")
+        await f.photos.appendAsset(extra)
+        try await f.store.enqueueLivePhotoAssets(context: f.photos.context, assets: [extra])
+        let before = await f.photos.visualCatalogCalls
+        await f.photos.failNextVisualCatalog()
+        await runtime.libraryChanged(.fullReconcileRequired); await runtime.waitForRound()
+        let after = await f.photos.visualCatalogCalls
+        XCTAssertEqual(after - before, 1, "An explicit reconciliation failure cannot immediately retry through processDueWork")
+        let summary = try await f.store.livePhotoInventorySummary(context: f.photos.context)
+        XCTAssertEqual(summary.identified, 4, "Independent Live Photo work must still run")
+        clock.advance(61)
+        await runtime.tick(); await runtime.waitForRound()
+        let resumed = await f.photos.visualCatalogCalls
+        XCTAssertEqual(resumed - after, 1, "A later recovery wake must retain the failed catalog obligation")
+    }
+
     func testUnavailableModelDoesNotSelfWakePendingScanWhileLivePhotosAdvance() async throws {
         let f = try await inventoryFixture(count: 3), config = try p8Configuration(), model = P8Model()
         let source = f.root.appendingPathComponent("source")
@@ -499,8 +527,9 @@ final class AdvancedRuntimeTests: XCTestCase {
         await runtime.tick(force: true)
         let advanced = await engineEventually { await f.photos.visualCatalogCalls > before }
         XCTAssertTrue(advanced, "Cloud resource read must not own the visual/catalog task")
+        let scanned = await engineEventually { await runtime.current().snapshot.latestScan.state == .completed }
+        XCTAssertTrue(scanned, "Source scanning must finish while the independent Live Photo read remains held")
         let reads = await f.photos.resourceReads; XCTAssertEqual(reads, 1)
-        let state = await runtime.current(); XCTAssertEqual(state.snapshot.latestScan.state, .completed)
         await runtime.pause(); await gate.release(); await runtime.waitForRound()
         let final = await runtime.current(); XCTAssertEqual(final.snapshot.livePhotoInventory?.identified, 0, "Pause cannot publish a late result as new progress")
         let pausedReads = await f.photos.resourceReads; XCTAssertEqual(pausedReads, 1, "Pause must keep the remaining two items unread")
@@ -543,6 +572,58 @@ final class AdvancedRuntimeTests: XCTestCase {
         try await restarted.prepareInjectedRuntime(); await restarted.tick(force: true); await restarted.waitForRound()
         let after = await photos.liveCatalogCalls, afterCreates = await photos.creates
         XCTAssertEqual(after, catalogs); XCTAssertEqual(afterCreates, 1)
+        await restarted.stop(); await restarted.waitForRound(); try FileManager.default.removeItem(at: root)
+    }
+    func testRecognizedSourcePairIsReservedWhileHistoricalMotionReviewWaits() async throws {
+        let root = try temporaryDirectory(), source = root.appendingPathComponent("source")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let photo = source.appendingPathComponent("pair.jpg"), motion = source.appendingPathComponent("pair.mov")
+        let other = source.appendingPathComponent("ordinary.mov"), identifier = UUID().uuidString
+        try makeLivePhotoImage(at: photo, identifier: identifier)
+        try await makeLivePhotoMotion(at: motion, identifier: identifier, audio: true)
+        try await makeLivePhotoMotion(at: other, identifier: nil, timedSample: false)
+        let store = try SyncStore(url: root.appendingPathComponent("runtime.sqlite")), sourceID = try await store.registerSource(url: source)
+        let context = LibraryContext(id: UUID(), epoch: 0), photos = CompletionPhotos(context: context, root: root)
+        let historical = livePhotoAsset(context: context, id: "old-motion", kind: .video)
+        await photos.add(historical); await photos.setResourceFile(motion, assetID: historical.assetID)
+        await photos.allowOrdinaryImports()
+        try await store.enqueueLivePhotoAssets(context: context, assets: [historical])
+        try await store.recordLivePhotoInventoryResult(context: context, assetID: historical.assetID, revision: historical.revision,
+            observations: [.init(resource: historical.resources[0], inspection: .identified(.init(contentIdentifier: identifier, role: .motion, stillImageTime: 0)))], retryPolicy: .requiresAttention)
+        try await completeEmptyInventory(store, context)
+        try store.recordLivePhotoChanges(context: context, changed: [historical.assetID], deleted: [], deferCompleted: true)
+        await photos.setRawAdmission(.busy)
+        let config = try p8Configuration(), clock = P12Clock(), model = P8Model()
+        await model.enableFingerprinting(true, version: config.fingerprint.version)
+        let factory: SyncRuntime.AdvancedFactory = { store, executor, directory, now, _ in
+            AdvancedRuntimeGraph(store: store, photos: photos, model: model, configuration: config,
+                executor: executor, budget: ImageWorkBudget(limits: config.resources), directory: directory, now: now)
+        }
+        let runtime = SyncRuntime(store: store, advancedFactory: factory, now: { clock.value }, authorized: { true })
+        try await runtime.prepareInjectedRuntime(); await runtime.tick(force: true); await runtime.waitForRound()
+        for _ in 0..<4 { clock.advance(6); await runtime.tick(force: true); await runtime.waitForRound() }
+        let scanned = await runtime.current().snapshot.latestScan.state
+        XCTAssertEqual(scanned, .completed)
+        let operations = try await store.loadLivePhotoOperationsForRecovery()
+        XCTAssertEqual(operations.count, 1); XCTAssertEqual(operations.first?.sourceFileIDs.count, 2)
+        let before = await photos.ordinaryCreates, nativeBefore = await photos.creates
+        XCTAssertEqual(before, ["ordinary.mov"], "Only unrelated files may use ordinary import while this pair waits")
+        XCTAssertEqual(nativeBefore, 0, "Historical resource review must finish before target creation")
+        let gate = InventoryReadGate(); await photos.holdRawRead(gate)
+        await photos.setRawAdmission(.available); await runtime.tick(force: true)
+        let entered = await engineEventually { await gate.entered }; XCTAssertTrue(entered)
+        let whileReading = await photos.creates; XCTAssertEqual(whileReading, 0)
+        await gate.release(); await runtime.waitForRound()
+        for _ in 0..<8 { clock.advance(6); await runtime.tick(force: true); await runtime.waitForRound() }
+        let image = try await store.file(sourceID: sourceID, relativePath: "pair.jpg")
+        let video = try await store.file(sourceID: sourceID, relativePath: "pair.mov")
+        XCTAssertEqual(image?.successID, "complete"); XCTAssertEqual(video?.successID, "complete")
+        let single = await photos.ordinaryCreates, native = await photos.creates
+        XCTAssertEqual(single, ["ordinary.mov"]); XCTAssertEqual(native, 1)
+        await runtime.stop(); await runtime.waitForRound()
+        let restarted = SyncRuntime(store: store, advancedFactory: factory, now: { clock.value }, authorized: { true })
+        try await restarted.prepareInjectedRuntime(); await restarted.tick(force: true); await restarted.waitForRound()
+        let afterRestart = await photos.creates; XCTAssertEqual(afterRestart, 1)
         await restarted.stop(); await restarted.waitForRound(); try FileManager.default.removeItem(at: root)
     }
     func testCompletionOnlyWorkerWaitsForRetryDeadlineThenFinishesInOneWake() async throws {

@@ -113,7 +113,7 @@ public actor LivePhotoInventoryCoordinator {
                 repeat {
                     let changes = try await photos.catalogChanges(baselineGeneration: session.baselineGeneration, throughGeneration: endpoint, afterAssetID: after, limit: batchSize)
                     if !changes.changedAssetIDs.isEmpty || !changes.deletedAssetIDs.isEmpty {
-                        try await store.applyLivePhotoDelta(.init(context: context, fromGeneration: session.baselineGeneration, toGeneration: endpoint, changedAssetIDs: changes.changedAssetIDs, deletedAssetIDs: changes.deletedAssetIDs))
+                        try await store.applyLivePhotoDelta(.init(context: context, fromGeneration: session.baselineGeneration, toGeneration: endpoint, changedAssetIDs: changes.changedAssetIDs, deletedAssetIDs: changes.deletedAssetIDs, insertedAssetIDs: changes.insertedAssetIDs))
                     }
                     if !changes.changedAssetIDs.isEmpty {
                         let changed = try await photos.livePhotoAssets(assetIDs: changes.changedAssetIDs, context: context)

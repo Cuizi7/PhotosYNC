@@ -66,9 +66,9 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
     private func discover(id: String, context: LibraryContext) async throws {
         let group = try await store.livePhotoGroup(context: context, contentIdentifier: id)
         if group?.deleted == true { return }
-        if try await store.requestLivePhotoReview(contentIdentifier: id, context: context) { return }
         let observations = try await store.livePhotoObservations(contentIdentifier: id, context: context)
         var available = [LivePhotoObservation](), files = [UUID](), hasNewMember = false
+        var newResources = Set<LivePhotoResourceRef>()
         for observation in observations {
             let needsCompletion = try await store.livePhotoObservationNeedsCompletion(observation.resource, context: context, targetID: group?.targetID)
             if let fileID = observation.resource.sourceFileID {
@@ -77,13 +77,23 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
                 if needsCompletion { files.append(fileID) }
             }
             hasNewMember = hasNewMember || needsCompletion
+            if needsCompletion { newResources.insert(observation.resource) }
             available.append(observation)
         }
-        guard !paused, hasNewMember, let photo = available.first(where: { $0.identity?.role == .photo }), let motion = available.first(where: { $0.identity?.role == .motion }) else { return }
+        guard !paused else { return }
+        _ = try await store.requestOwnImportReview(contentIdentifier: id, context: context,
+            observations: available, newResources: newResources, targetID: group?.targetID)
+        guard !paused, hasNewMember else { return }
+        // A catalog revisit is not new pairing demand. Only an unhandled member
+        // may wake historical resources; retirement has its own targeted review.
+        _ = try await store.requestLivePhotoReview(contentIdentifier: id, context: context)
+        guard let photo = available.first(where: { $0.identity?.role == .photo }), let motion = available.first(where: { $0.identity?.role == .motion }) else { return }
         guard !(try await store.livePhotoDiscoveryIsBlocked(context: context, contentIdentifier: id, resources: available.map(\.resource))) else { return }
         var op = LivePhotoOperation(context: context, contentIdentifier: id, photo: photo.resource, motion: motion.resource, sourceFileIDs: Array(Set(files)).sorted { $0.uuidString < $1.uuidString })
         op.discoveryResources = available.map(\.resource)
-        _ = try await store.reserveLivePhotoOperation(op)
+        // A completed directory may drain ordinary imports immediately. Reserve
+        // recognized pairs now; planned work waits for this group's fresh evidence.
+        _ = try await store.reserveLivePhotoOperation(op, unhandledResources: newResources)
     }
     private func sourceStamp(_ ref: LivePhotoResourceRef) -> FileStamp? { if case .source(_, let stamp) = ref { return stamp }; return nil }
 
@@ -98,12 +108,20 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
         guard !paused, try await photos.verifyLivePhotoContext(context: currentContext, anchorAssetIDs: binding.anchors, allowUnanchored: !binding.requiresProof) else { return }
         workContext = currentContext
         try await store.settleSupersededLivePhotoAttempts(context: currentContext)
-        for original in operations where original.context.id == currentContext.id {
+        let remaining = try await store.loadLivePhotoOperationsForRecovery()
+        for original in remaining where original.context.id == currentContext.id {
             guard !paused else { return }
             var op = original
             if op.context != currentContext {
                 guard try await store.rebindLivePhotoOperationContext(operationID: op.id, expected: op.context, current: currentContext) else { continue }
                 op.context = currentContext
+            }
+            if op.stage == .readyToRetire, !op.holdsUnknownMutation,
+               op.deferralReason == .protectedInformation,
+               (op.retirementPolicyVersion ?? 1) < LivePhotoRetirementPolicy.version {
+                op.retirementPolicyVersion = LivePhotoRetirementPolicy.version
+                op.deferralReason = nil; op.error = nil; op.nextRetryAt = nil
+                _ = try await store.saveLivePhotoOperation(op, expectedStage: .readyToRetire)
             }
             guard op.creationEvidence == .submitted || op.creationEvidence == .unknown else { continue }
             // A missing placeholder is unknown; it never grants permission to create again.
@@ -282,8 +300,13 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
         var op = incoming
         switch op.stage {
         case .planned:
-            let generation = try await photos.candidateSnapshot().generation
             guard try await photos.livePhotoLibraryContext() == op.context else { return false }
+            let observations = try await store.livePhotoObservations(contentIdentifier: op.contentIdentifier, context: op.context)
+            let ownReview = try await store.requestOwnImportReview(contentIdentifier: op.contentIdentifier, context: op.context,
+                observations: observations, newResources: Set(op.discoveryResources ?? [op.photo, op.motion]), targetID: op.requiredTargetID)
+            let historicalReview = try await store.requestLivePhotoReview(contentIdentifier: op.contentIdentifier, context: op.context)
+            guard !ownReview, !historicalReview, !paused else { return false }
+            let generation = try await photos.candidateSnapshot().generation
             var unresolvedTarget = false
             if op.requiredTargetID == nil { unresolvedTarget = try await store.hasUnresolvedLivePhotoCandidates(context: op.context) }
             guard try await store.livePhotoInventorySummary(context: op.context).phase == .completed,
@@ -333,13 +356,25 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
             return true
         case .created, .verifying:
             guard let target = op.targetID, !paused else { return false }
-            let verification = try await photos.verifyLivePhoto(assetID: target, operation: op)
+            guard let before = try await photos.livePhotoAssets(assetIDs: [target], context: op.context).first else { throw PhotosRepresentationError.unavailable }
+            guard !paused, try await photos.livePhotoLibraryContext() == op.context else { return false }
+            try await store.enqueueLivePhotoAssets(context: op.context, assets: [before])
+            let reviewGeneration = try await store.livePhotoInventoryGeneration(context: op.context, assetID: target)
+            let evidence = try await photos.verifyLivePhotoWithEvidence(assetID: target, operation: op)
+            let verification = evidence.verification
             guard !paused else { return false }
             let preserved = verification.passed ? try await targetContainsInputs(op) : false
             var result = verification
             result.passed = result.passed && preserved
             result.details.append(preserved ? "原始资源逐字节一致，方向、画面、时长和音轨保持" : "原始资源一致性尚未确认")
-            try await store.recordLivePhotoVerification(operationID: op.id, verification: result)
+            guard !paused, try await photos.livePhotoLibraryContext() == op.context else { return false }
+            if let descriptor = evidence.descriptor {
+                guard descriptor == before,
+                      try await photos.livePhotoAssets(assetIDs: [target], context: op.context).first == descriptor else { throw LivePhotoReadDeferred.resourceChanged }
+            }
+            try await store.recordLivePhotoVerification(operationID: op.id, verification: result,
+                inventoryEvidence: result.passed && evidence.descriptor != nil ? evidence : nil,
+                expectedInventoryGeneration: reviewGeneration)
             return true
         case .readyToRetire:
             guard !paused, let target = op.targetID else { return false }
@@ -350,22 +385,23 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
             let generation = try await photos.candidateSnapshot().generation
             let targetDescriptor = try await photos.livePhotoAssets(assetIDs: [target], context: op.context).first
             guard targetDescriptor?.isLivePhoto == true, targetDescriptor?.revision == op.verification?.revision else { throw PhotoKitGatewayError.libraryChanged }
-            let targetSnapshot = try await photos.livePhotoPreservationSnapshot(assetID: target, context: op.context)
             var reasons = [String]()
             for id in op.oldAssetIDs {
                 guard let frozen = op.oldSnapshots[id] else { reasons.append("旧项目快照未知"); continue }
                 let current = try await photos.livePhotoPreservationSnapshot(assetID: id, context: op.context)
                 let descriptor = try await photos.livePhotoAssets(assetIDs: [id], context: op.context).first
-                // Titles are explicitly excluded from retirement protection; resource revision checks remain mandatory.
-                var comparable = current; comparable.title = frozen.title
-                guard comparable == frozen, descriptor?.revision == frozen.revision, descriptor?.isLivePhoto == false else { throw PhotoKitGatewayError.libraryChanged }
+                // Metadata values do not gate cleanup. Current resource versions and
+                // any unpreserved edits/extra content still require separate proof.
+                guard current.revision == frozen.revision, descriptor?.revision == frozen.revision,
+                      descriptor?.isLivePhoto == false else { throw PhotoKitGatewayError.libraryChanged }
                 let preserved = try await oldResourcePreserved(id: id, target: targetDescriptor!, op: op)
-                if case .retain(let why) = LivePhotoRetirementPolicy.evaluate(old: current, target: targetSnapshot, resourcePreserved: preserved) { reasons += why }
+                if case .retain(let why) = LivePhotoRetirementPolicy.evaluate(old: current, resourcePreserved: preserved) { reasons += why }
             }
             guard reasons.isEmpty else {
                 op.error = "Live Photo 已补齐，旧项目待清理：" + Set(reasons).sorted().joined(separator: "；")
                 op.deferralReason = .protectedInformation
-                op.nextRetryAt = .distantFuture // Do not repeatedly prompt or reread unchanged protected information.
+                op.retirementPolicyVersion = LivePhotoRetirementPolicy.version
+                op.nextRetryAt = .distantFuture // Do not repeatedly reread unchanged unpreserved content.
                 _ = try await store.saveLivePhotoOperation(op, expectedStage: .readyToRetire); return true
             }
             guard !paused, try await sourcesAdmitted(op), try await photos.candidateSnapshot().generation == generation,

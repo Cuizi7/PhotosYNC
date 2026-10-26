@@ -170,6 +170,8 @@ public struct LivePhotoOperation: Codable, Equatable, Sendable {
     public var error: String?
     public var nextRetryAt: Date?
     public var deferralReason: LivePhotoDeferralReason?
+    /// Missing in legacy payloads whose metadata protection can now be reevaluated once.
+    public var retirementPolicyVersion: Int?
     public var limitedResources: [LivePhotoResourceRef]?
     /// An unsubmitted attempt can finish because a later verified operation
     /// covers its exact resources. Its own submission evidence stays unchanged.

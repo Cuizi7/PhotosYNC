@@ -844,6 +844,11 @@ actor FixtureLivePhotoGateway: LivePhotoPhotosGateway {
     func holdCatalog(_ gate: InventoryReadGate, visual: Bool) { if visual { visualGate = gate } else { liveCatalogGate = gate } }
     func beginCatalogSession(expectedGeneration: Int) async throws -> PhotosCatalogSession { catalogBeginCount += 1; return .init(baselineGeneration: expectedGeneration) }
     var visualCatalogCalls = 0
+    private var catalogJournal: (any PhotosIndexGateway)?
+    func useCatalogJournal(_ gateway: any PhotosIndexGateway) { catalogJournal = gateway }
+    func advanceGeneration() { generation += 1 }
+    private var visualCatalogFailure = false
+    func failNextVisualCatalog() { visualCatalogFailure = true }
     func holdNextRead(_ gate: InventoryReadGate) { readGate = gate }
     var readFailure: LivePhotoResourceReadError?
     var changeOnRead = false
@@ -886,7 +891,8 @@ actor FixtureLivePhotoGateway: LivePhotoPhotosGateway {
         return assets.filter { assetIDs.contains($0.assetID) }
     }
     func catalogChanges(baselineGeneration: Int, throughGeneration: Int, afterAssetID: String?, limit: Int) async throws -> PhotosCatalogChangeBatch {
-        .init(changedAssetIDs: changesDuringCatalog.filter { $0 > (afterAssetID ?? "") }, deletedAssetIDs: [], nextAssetID: nil)
+        if let catalogJournal { return try await catalogJournal.catalogChanges(baselineGeneration: baselineGeneration, throughGeneration: throughGeneration, afterAssetID: afterAssetID, limit: limit) }
+        return .init(changedAssetIDs: changesDuringCatalog.filter { $0 > (afterAssetID ?? "") }, deletedAssetIDs: [], nextAssetID: nil)
     }
     func catalogCoverage(baselineGeneration: Int) async throws -> Int { generation }
     func catalogCoverage(session: PhotosCatalogSession) async throws -> Int { generation }
@@ -908,7 +914,12 @@ actor FixtureLivePhotoGateway: LivePhotoPhotosGateway {
     func resourcesEqual(_ lhs: LivePhotoResourceRef, _ rhs: LivePhotoResourceRef, budget: LivePhotoResourceBudget) async throws -> Bool { lhs == rhs }
     func create(fileURL: URL, kind: MediaKind, expectedGeneration: Int, onPlaceholder: @escaping @Sendable (String) throws -> Void) async throws -> String { throw PhotosRepresentationError.unavailable }
     func reconcile(placeholder: String?) async throws -> ImportEvidence { .unknown }
-    func representationCatalog(offset: Int, limit: Int, expectedGeneration: Int) async throws -> RepresentationPage { visualCatalogCalls += 1; if let gate = visualGate { visualGate = nil; await gate.hold() }; return .init(context: context, generation: generation, descriptors: [], nextOffset: nil) }
+    func representationCatalog(offset: Int, limit: Int, expectedGeneration: Int) async throws -> RepresentationPage {
+        visualCatalogCalls += 1
+        if let gate = visualGate { visualGate = nil; await gate.hold() }
+        if visualCatalogFailure { visualCatalogFailure = false; throw PhotoKitGatewayError.libraryUnavailable }
+        return .init(context: context, generation: generation, descriptors: [], nextOffset: nil)
+    }
     nonisolated func changes() -> AsyncStream<PhotosIndexChange> { AsyncStream { $0.finish() } }
     func readRepresentation(_ descriptor: RepresentationDescriptor) async throws -> LoadedRepresentation { throw PhotosRepresentationError.unavailable }
 }

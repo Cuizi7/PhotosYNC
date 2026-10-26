@@ -2,35 +2,36 @@ import XCTest
 @testable import PhotoSyncCore
 
 final class LivePhotoRetirementTests: XCTestCase {
-    func testRequiresBytesAndRemainingProtectedFields() {
+    func testRequiresExactResourcesButNotKnownMetadata() {
         let known = knownLivePhotoSnapshot()
-        XCTAssertEqual(LivePhotoRetirementPolicy.evaluate(old: known, target: known, resourcePreserved: true), .eligible)
-        XCTAssertNotEqual(LivePhotoRetirementPolicy.evaluate(old: known, target: known, resourcePreserved: false), .eligible)
-        for key in ["caption", "keywords", "date", "location", "rating", "albums"] {
+        XCTAssertEqual(LivePhotoRetirementPolicy.evaluate(old: known, resourcePreserved: true), .eligible)
+        XCTAssertNotEqual(LivePhotoRetirementPolicy.evaluate(old: known, resourcePreserved: false), .eligible)
+        for key in ["caption", "keywords", "date", "location", "rating", "albums", "favorite", "hidden"] {
             var old = known
             switch key { case "caption": old.caption = .unknown
             case "keywords": old.keywords = .unknown; case "date": old.creationDate = .unknown
-            case "location": old.location = .unknown; case "rating": old.rating = .unknown; default: old.albumIDs = .unknown }
-            XCTAssertNotEqual(LivePhotoRetirementPolicy.evaluate(old: old, target: known, resourcePreserved: true), .eligible, key)
+            case "location": old.location = .unknown; case "rating": old.rating = .unknown
+            case "favorite": old.favorite = .unknown; case "hidden": old.hidden = .unknown; default: old.albumIDs = .unknown }
+            XCTAssertEqual(LivePhotoRetirementPolicy.evaluate(old: old, resourcePreserved: true), .eligible, key)
         }
     }
     func testTitlesDoNotPreventRetirementOfPreservedResources() {
         let titles: [PreservedField<String>] = [.unknown, .emptyOrNotApplicable, .value("old title"), .value("different title")]
         for oldTitle in titles {
-            for targetTitle in titles {
-                var old = knownLivePhotoSnapshot(), target = knownLivePhotoSnapshot()
-                old.title = oldTitle; target.title = targetTitle
-                XCTAssertEqual(LivePhotoRetirementPolicy.evaluate(old: old, target: target, resourcePreserved: true), .eligible)
-            }
+            var old = knownLivePhotoSnapshot(); old.title = oldTitle
+            XCTAssertEqual(LivePhotoRetirementPolicy.evaluate(old: old, resourcePreserved: true), .eligible)
         }
     }
     func testEditsExtraResourcesAndSharedAreRetained() {
-        for key in ["edit", "extra", "shared"] {
+        for key in ["edit", "extra", "shared", "unknown-edit", "unknown-extra", "unknown-shared"] {
             var old = knownLivePhotoSnapshot()
             if key == "edit" { old.hasAdjustments = .value(true) }
             if key == "extra" { old.hasExtraResources = .value(true) }
             if key == "shared" { old.isSharedAlbum = .value(true) }
-            XCTAssertNotEqual(LivePhotoRetirementPolicy.evaluate(old: old, target: knownLivePhotoSnapshot(), resourcePreserved: true), .eligible)
+            if key == "unknown-edit" { old.hasAdjustments = .unknown }
+            if key == "unknown-extra" { old.hasExtraResources = .unknown }
+            if key == "unknown-shared" { old.isSharedAlbum = .unknown }
+            XCTAssertNotEqual(LivePhotoRetirementPolicy.evaluate(old: old, resourcePreserved: true), .eligible)
         }
     }
     func testMergeAlbumsFlagsAndPreserveConflict() {
@@ -41,10 +42,15 @@ final class LivePhotoRetirementTests: XCTestCase {
         let target = LivePhotoRetirementPolicy.mergeForCreation(photo: photo, motion: motion)
         XCTAssertEqual(target.albumIDs, .value(["a", "b"])); XCTAssertEqual(target.favorite, .value(true)); XCTAssertEqual(target.hidden, .value(true))
         XCTAssertEqual(target.creationDate, photo.creationDate)
-        XCTAssertNotEqual(LivePhotoRetirementPolicy.evaluate(old: motion, target: target, resourcePreserved: true), .eligible)
+        XCTAssertEqual(LivePhotoRetirementPolicy.evaluate(old: motion, resourcePreserved: true), .eligible)
     }
-    func testExistingTargetIsNotRewrittenToMatchOldInformation() {
-        var old = knownLivePhotoSnapshot(); old.caption = .value("keep me")
-        XCTAssertNotEqual(LivePhotoRetirementPolicy.evaluate(old: old, target: knownLivePhotoSnapshot(), resourcePreserved: true), .eligible)
+    func testDifferentMetadataDoesNotRetainExactOldResources() {
+        var old = knownLivePhotoSnapshot()
+        old.caption = .value("old caption"); old.title = .value("old title")
+        old.creationDate = .value(Date(timeIntervalSince1970: 100.79))
+        old.location = .value(.init(latitude: 10, longitude: 20, altitude: 22))
+        old.favorite = .value(true); old.hidden = .value(true); old.rating = .value(3)
+        old.keywords = .value(["old keyword"]); old.albumIDs = .value(["old album"])
+        XCTAssertEqual(LivePhotoRetirementPolicy.evaluate(old: old, resourcePreserved: true), .eligible)
     }
 }

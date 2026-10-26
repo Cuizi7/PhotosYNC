@@ -2,6 +2,106 @@ import XCTest
 @testable import PhotoSyncCore
 
 final class LivePhotoCoordinatorTests: XCTestCase {
+    func testOwnSingleWaitsForCounterpartAndCanPairAfterSourceIsDisabled() async throws {
+        let f = try await completionFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let second = try await f.store.sourceFile(id: f.second)
+        try await f.store.saveLivePhotoObservation(.init(resource: .source(fileID: f.second, stamp: try XCTUnwrap(second).file.stamp), inspection: .noIdentifier))
+        let old = livePhotoAsset(context: f.photos.context, id: "old-photo")
+        await f.photos.add(old)
+        let attempt = UUID()
+        try await f.store.beginAttempt(fileID: f.first, attemptID: attempt)
+        try f.store.checkpointPlaceholder(fileID: f.first, attemptID: attempt, identifier: old.assetID)
+        try f.store.bindOwnImportPlaceholder(old.assetID, context: f.photos.context)
+        try await f.store.markImported(fileID: f.first, attemptID: attempt, identifier: old.assetID)
+        try await f.store.enqueueLivePhotoAssets(context: f.photos.context, assets: [old])
+        try await completeEmptyInventory(f.store, f.photos.context)
+        let completion = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata(), sourceAdmission: { _ in true })
+        for _ in 0..<3 {
+            try await completion.observeDirectory(sourceID: f.sourceID, relativeDirectory: "", fileIDs: [f.first])
+            _ = try await completion.advanceNext(now: Date())
+        }
+        let before = await f.photos.rawReadCount
+        XCTAssertEqual(before, 0, "A lone source-known member is not new pairing demand")
+        try await f.store.disableSource(id: f.sourceID)
+        let motion = livePhotoAsset(context: f.photos.context, id: "old-motion", kind: .video)
+        await f.photos.add(motion)
+        try await f.store.enqueueLivePhotoAssets(context: f.photos.context, assets: [motion])
+        try await f.store.recordLivePhotoInventoryResult(context: f.photos.context, assetID: motion.assetID, revision: motion.revision,
+            observations: [.init(resource: motion.resources[0], inspection: .identified(.init(contentIdentifier: "pair", role: .motion)))], retryPolicy: .requiresAttention)
+        _ = try await completion.advanceNext(now: Date())
+        let needsRead = try await f.store.nextLivePhotoInventoryItem(context: f.photos.context, now: Date())
+        XCTAssertEqual(needsRead?.assetID, old.assetID)
+        let raw = try await f.store.livePhotoObservation(for: old.resources[0]); XCTAssertNil(raw)
+        let inventory = LivePhotoInventoryCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
+        _ = try await inventory.processNextInventoryItem(now: Date())
+        for _ in 0..<7 { _ = try await completion.advanceNext(now: Date()) }
+        let creates = await f.photos.creates, inputs = await f.photos.inputs
+        XCTAssertEqual(creates, 1); XCTAssertTrue(inputs.contains(old.assetID), "Pairing uses the verified Photos original, never a disabled source")
+    }
+
+    func testVerificationCannotPublishAcrossSameRevisionInvalidation() async throws {
+        let f = try await completionFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        try await completeEmptyInventory(f.store, f.photos.context)
+        let completion = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata(), sourceAdmission: { _ in true })
+        _ = try await completion.advanceNext(now: Date())
+        let assets = try await f.photos.livePhotoAssets(assetIDs: ["complete"], context: f.photos.context)
+        let target = try XCTUnwrap(assets.first)
+        try await f.store.enqueueLivePhotoAssets(context: f.photos.context, assets: [target])
+        await f.photos.onVerification {
+            try f.store.recordLivePhotoChanges(context: target.context, changed: [target.assetID], deleted: [])
+            try await f.store.enqueueLivePhotoAssets(context: target.context, assets: [target])
+        }
+        do { _ = try await completion.advanceNext(now: Date()) }
+        catch LivePhotoReadDeferred.resourceChanged {}
+        let operations = try await f.store.loadLivePhotoOperationsForRecovery()
+        XCTAssertEqual(operations.first?.creationEvidence, .confirmed)
+        XCTAssertEqual(operations.first?.stage, .created, "A later change must keep verification open without erasing creation")
+        XCTAssertNil(operations.first?.verification)
+    }
+
+    func testVerifiedTargetDoesNotRepeatInventoryResourceReads() async throws {
+        let f = try await completionFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        try await completeEmptyInventory(f.store, f.photos.context)
+        let completion = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata(), sourceAdmission: { _ in true })
+        _ = try await completion.advanceNext(now: Date())
+        let assets = try await f.photos.livePhotoAssets(assetIDs: ["complete"], context: f.photos.context)
+        let target = try XCTUnwrap(assets.first)
+        try await f.store.enqueueLivePhotoAssets(context: f.photos.context, assets: [target])
+        _ = try await completion.advanceNext(now: Date())
+        let before = await f.photos.rawReadCount
+        let inventory = LivePhotoInventoryCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
+        _ = try await inventory.processNextInventoryItem(now: Date())
+        let after = await f.photos.rawReadCount
+        XCTAssertEqual(after, before, "A successful output verification already inspected both original resources")
+        let current = try await f.store.livePhotoObservation(for: target.resources[0])
+        XCTAssertNotNil(current)
+        let summary = try await f.store.livePhotoInventorySummary(context: f.photos.context)
+        XCTAssertEqual(summary.pending, 0)
+    }
+
+    func testCompletedSourceGroupDoesNotRequeueOldResourcesWithoutNewMembers() async throws {
+        let f = try await completionFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        try await completeEmptyInventory(f.store, f.photos.context)
+        let completion = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata(), sourceAdmission: { _ in true })
+        for _ in 0..<5 { _ = try await completion.advanceNext(now: Date()) }
+        let group = try await f.store.livePhotoGroup(context: f.photos.context, contentIdentifier: "pair")
+        XCTAssertEqual(group?.completed, true)
+
+        let old = livePhotoAsset(context: f.photos.context, id: "historical-photo")
+        try await f.store.enqueueLivePhotoAssets(context: f.photos.context, assets: [old])
+        try await f.store.recordLivePhotoInventoryResult(context: f.photos.context, assetID: old.assetID, revision: old.revision,
+            observations: [.init(resource: old.resources[0], inspection: .identified(.init(contentIdentifier: "pair", role: .photo)))], retryPolicy: .requiresAttention)
+        try f.store.recordLivePhotoChanges(context: f.photos.context, changed: [old.assetID], deleted: [], deferCompleted: true)
+        try await f.store.enqueueLivePhotoAssets(context: f.photos.context, assets: [old])
+
+        try await completion.observeDirectory(sourceID: f.sourceID, relativeDirectory: "", fileIDs: [f.first, f.second])
+        let work = try await f.store.nextLivePhotoInventoryItem(context: f.photos.context, now: Date())
+        XCTAssertNil(work, "Revisiting unchanged completed source members must not demand another old-resource read")
+        let summary = try await f.store.livePhotoInventorySummary(context: f.photos.context)
+        XCTAssertEqual(summary.pending, 0)
+        XCTAssertEqual(summary.processed, 2, "Both the verified target and historical recognition remain recorded")
+    }
+
     func testRetirementWaitsForStaleEvidenceAndResumesAfterDemandReview() async throws {
         let f = try await completionFixture(photosOnly: true); defer { try? FileManager.default.removeItem(at: f.root) }
         let completion = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
@@ -30,6 +130,12 @@ final class LivePhotoCoordinatorTests: XCTestCase {
         let refreshOnly = try await inventory.processNextInventoryItem(now: Date()); XCTAssertTrue(refreshOnly)
         let c = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata(), sourceAdmission: { _ in true })
         try await c.observeDirectory(sourceID: f.sourceID, relativeDirectory: "", fileIDs: [f.first, f.second])
+        let firstReserved = try await f.store.livePhotoMemberIsReserved(id: f.first)
+        let secondReserved = try await f.store.livePhotoMemberIsReserved(id: f.second)
+        XCTAssertTrue(firstReserved); XCTAssertTrue(secondReserved)
+        let ordinary = try await f.store.nextPendingFile(sourceIDs: [f.sourceID], afterOrder: nil)
+        XCTAssertNil(ordinary, "A recognized pair must be reserved before historical resource review finishes")
+        _ = try await c.advanceNext(now: Date())
         let before = await f.photos.creates; XCTAssertEqual(before, 0)
         let current = try await f.store.livePhotoObservation(for: item.resources[0]); XCTAssertNil(current)
         let rechecked = try await inventory.processNextInventoryItem(now: Date()); XCTAssertTrue(rechecked)
@@ -208,7 +314,14 @@ final class LivePhotoCoordinatorTests: XCTestCase {
         let f = try await completionFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
         try await completeEmptyInventory(f.store, f.photos.context)
         let c = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata(), sourceAdmission: { _ in true })
-        for _ in 0..<5 { _ = try await c.advanceNext(now: Date()) }
+        _ = try await c.advanceNext(now: Date())
+        // A pre-upgrade verification did not persist inventory evidence. Such
+        // a target still needs a fresh read before a late source can reuse it.
+        let legacyOperations = try await f.store.loadLivePhotoOperationsForRecovery()
+        let legacy = try XCTUnwrap(legacyOperations.first)
+        try await f.store.recordLivePhotoVerification(operationID: legacy.id,
+            verification: .init(assetID: "complete", revision: "r1", passed: true))
+        try await f.store.completeLivePhotoWithoutRetirement(operationID: legacy.id)
         let motion = try await appendCompletionSource(store: f.store, sourceID: f.sourceID, filename: "late.mov", kind: .video)
         try await c.observeDirectory(sourceID: f.sourceID, relativeDirectory: "", fileIDs: [motion])
         await f.photos.useRawValidity(.init(check: { throw LivePhotoReadDeferred.classificationPending }, release: {}))
@@ -417,11 +530,10 @@ final class LivePhotoCoordinatorTests: XCTestCase {
         for _ in 0..<5 { _ = try await c.advanceNext(now: Date()) }
         let targets = try await f.photos.livePhotoAssets(assetIDs: ["complete"], context: f.photos.context)
         let target = try XCTUnwrap(targets.first)
-        try await f.store.enqueueLivePhotoAssets(context: f.photos.context, assets: [target])
-        let observations = target.resources.enumerated().map { i, ref in
-            LivePhotoObservation(resource: ref, inspection: .identified(.init(contentIdentifier: "pair", role: i == 0 ? .photo : .motion)))
+        for ref in target.resources {
+            let observed = try await f.store.livePhotoObservation(for: ref)
+            XCTAssertNotNil(observed?.identity, "Output verification must have populated the reusable identity")
         }
-        try await f.store.recordLivePhotoInventoryResult(context: f.photos.context, assetID: target.assetID, revision: target.revision, observations: observations, retryPolicy: .automatic(nextRetryAt: Date().addingTimeInterval(60)))
         for batch in 1...2 {
             let motion = try await appendCompletionSource(store: f.store, sourceID: f.sourceID, filename: "late-\(batch).mov", kind: .video)
             try await c.observeDirectory(sourceID: f.sourceID, relativeDirectory: "", fileIDs: [motion])
@@ -472,7 +584,8 @@ final class LivePhotoCoordinatorTests: XCTestCase {
     }
     func testLaterHalfReusesTargetWhileOldCleanupIsRetained() async throws {
         let f = try await completionFixture(photosOnly: true); defer { try? FileManager.default.removeItem(at: f.root) }
-        await f.photos.setUnknownCaption()
+        var edited = knownLivePhotoSnapshot(); edited.hasAdjustments = .value(true)
+        await f.photos.setSnapshot(edited, assetID: "old-photo")
         let c = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata(), sourceAdmission: { _ in true })
         for _ in 0..<5 { _ = try await c.advanceNext(now: Date()) }
         let motion = try await appendCompletionSource(store: f.store, sourceID: f.sourceID, filename: "later.mov", kind: .video)
@@ -675,17 +788,227 @@ final class LivePhotoCoordinatorTests: XCTestCase {
         let count = await f.photos.retires, blocks = await f.photos.blocks
         XCTAssertEqual(count, 1); XCTAssertFalse(blocks.isEmpty)
     }
-    func testUnknownInformationRetainsOldItemsAndPausePreventsCreate() async throws {
+    func testUnknownMetadataAllowsRetirementButPausePreventsCreate() async throws {
         let f = try await completionFixture(photosOnly: true); defer { try? FileManager.default.removeItem(at: f.root) }
         await f.photos.setUnknownCaption()
         let c = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata(), sourceAdmission: { _ in true }); await c.setPaused(true)
         _ = try await c.advanceNext(now: Date()); let before = await f.photos.creates; XCTAssertEqual(before, 0)
         await c.setPaused(false)
         for _ in 0..<8 { _ = try await c.advanceNext(now: Date()) }
-        let creates = await f.photos.creates, retires = await f.photos.retires; XCTAssertEqual(creates, 1); XCTAssertEqual(retires, 0)
+        let creates = await f.photos.creates, retires = await f.photos.retires; XCTAssertEqual(creates, 1); XCTAssertEqual(retires, 1)
         let summary = try await c.summary(); XCTAssertEqual(summary.awaitingRetirement, 0)
         XCTAssertEqual(summary.limitedGroups, 0)
         let activity = await c.activity(); XCTAssertEqual(activity, .idle)
+    }
+    func testMetadataChangedAfterVerificationStillRetiresExactOldResources() async throws {
+        let f = try await completionFixture(photosOnly: true); defer { try? FileManager.default.removeItem(at: f.root) }
+        let c = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
+        _ = try await c.advanceNext(now: Date()); _ = try await c.advanceNext(now: Date())
+        var changed = knownLivePhotoSnapshot()
+        changed.creationDate = .value(Date(timeIntervalSince1970: 100.79))
+        changed.location = .value(.init(latitude: 10, longitude: 20, altitude: 22))
+        changed.favorite = .value(true); changed.hidden = .value(true)
+        changed.caption = .value("changed caption"); changed.rating = .value(4)
+        changed.keywords = .value(["changed keyword"]); changed.albumIDs = .unknown
+        await f.photos.setSnapshot(changed, assetID: "old-motion")
+        _ = try await c.advanceNext(now: Date())
+        let old = try await f.photos.livePhotoAssets(assetIDs: ["old-photo", "old-motion"], context: f.photos.context)
+        let target = try await f.photos.livePhotoAssets(assetIDs: ["complete"], context: f.photos.context)
+        XCTAssertTrue(old.isEmpty); XCTAssertEqual(target.count, 1)
+        let events = await f.photos.events; XCTAssertEqual(events, ["create", "verify", "retire"])
+    }
+    func testRecoveryReevaluatesLegacyMetadataHoldWithoutRecreatingTarget() async throws {
+        let f = try await completionFixture(photosOnly: true); defer { try? FileManager.default.removeItem(at: f.root) }
+        let c = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
+        _ = try await c.advanceNext(now: Date()); _ = try await c.advanceNext(now: Date())
+        let operations = try await f.store.loadLivePhotoOperationsForRecovery()
+        var held = try XCTUnwrap(operations.first)
+        XCTAssertEqual(held.stage, .readyToRetire)
+        held.deferralReason = .protectedInformation; held.nextRetryAt = .distantFuture
+        held.error = "Live Photo 已补齐，旧项目待清理：日期或位置存在差异"
+        _ = try await f.store.saveLivePhotoOperation(held, expectedStage: .readyToRetire)
+        await f.photos.setUnknownCaption()
+        let restarted = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
+        for _ in 0..<5 { _ = try await restarted.advanceNext(now: Date()) }
+        let old = try await f.photos.livePhotoAssets(assetIDs: ["old-photo", "old-motion"], context: f.photos.context)
+        XCTAssertTrue(old.isEmpty)
+        let events = await f.photos.events; XCTAssertEqual(events, ["create", "verify", "retire"])
+        let saved = try await f.store.livePhotoOperation(id: held.id)
+        XCTAssertEqual(saved?.stage, .complete); XCTAssertEqual(saved?.retirementEvidence, .confirmed)
+    }
+    func testContentProtectionHoldIsNotReopenedOnEveryRestart() async throws {
+        let f = try await completionFixture(photosOnly: true); defer { try? FileManager.default.removeItem(at: f.root) }
+        var edited = knownLivePhotoSnapshot(); edited.hasAdjustments = .value(true)
+        await f.photos.setSnapshot(edited, assetID: "old-photo")
+        let c = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
+        for _ in 0..<5 { _ = try await c.advanceNext(now: Date()) }
+        let before = await f.photos.rawReadCount
+        let restarted = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
+        for _ in 0..<5 { _ = try await restarted.advanceNext(now: Date()) }
+        let after = await f.photos.rawReadCount, retires = await f.photos.retires
+        XCTAssertEqual(after, before); XCTAssertEqual(retires, 0)
+    }
+    func testLegacyCleanupSiblingsShareExactRetirementEvidenceWithoutTreatingNotificationsAsSuccess() async throws {
+        for (notifyBeforeCallback, unknown) in [(false, false), (true, false), (true, true)] {
+            let f = try await completionFixture(photosOnly: true); defer { try? FileManager.default.removeItem(at: f.root) }
+            let c = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
+            _ = try await c.advanceNext(now: Date()); _ = try await c.advanceNext(now: Date())
+            let existing = try await f.store.loadLivePhotoOperationsForRecovery()
+            var old = try XCTUnwrap(existing.first)
+            old.deferralReason = .protectedInformation; old.nextRetryAt = .distantFuture
+            _ = try await f.store.saveLivePhotoOperation(old, expectedStage: .readyToRetire)
+            let assets = try await f.photos.livePhotoAssets(assetIDs: ["complete"], context: f.photos.context)
+            let target = try XCTUnwrap(assets.first)
+            var sibling = old; sibling.id = UUID(); sibling.photo = target.resources[0]; sibling.motion = target.resources[1]
+            sibling.creationEvidence = .notSubmitted; sibling.reusedTarget = true
+            sibling.equivalentResources = [old.photo, old.motion] + target.resources
+            sibling.discoveryResources = sibling.equivalentResources
+            let reserved = try await f.store.reserveLivePhotoOperation(sibling); XCTAssertTrue(reserved)
+            try await c.recover()
+            if unknown { await f.photos.setRetirementUnknown() }
+            if notifyBeforeCallback {
+                let gate = InventoryReadGate(); await f.photos.holdMutation(gate, retirement: true)
+                let advance = Task { try await c.advanceNext(now: Date(), refreshDiscovery: false) }
+                let entered = await engineEventually { await gate.entered }; XCTAssertTrue(entered)
+                try f.store.recordLivePhotoChanges(context: f.photos.context, changed: [], deleted: old.oldAssetIDs)
+                let during = try await f.store.livePhotoGroup(context: f.photos.context, contentIdentifier: "pair")
+                XCTAssertEqual(during?.deleted, false)
+                let pending = try await f.store.loadLivePhotoOperationsForRecovery()
+                XCTAssertEqual(pending.count, 2, "A deletion notification must not confirm either operation")
+                await gate.release(); _ = try await advance.value
+            } else {
+                _ = try await c.advanceNext(now: Date(), refreshDiscovery: false)
+                try f.store.recordLivePhotoChanges(context: f.photos.context, changed: [], deleted: old.oldAssetIDs)
+            }
+            for _ in 0..<5 { _ = try await c.advanceNext(now: Date(), refreshDiscovery: false) }
+            let group = try await f.store.livePhotoGroup(context: f.photos.context, contentIdentifier: "pair")
+            XCTAssertEqual(group?.deleted, false)
+            let remaining = try await f.store.loadLivePhotoOperationsForRecovery()
+            let retires = await f.photos.retires; XCTAssertEqual(retires, 1)
+            if unknown {
+                XCTAssertTrue(remaining.contains(where: \.holdsUnknownMutation))
+                XCTAssertEqual(remaining.count, 2)
+            } else {
+                XCTAssertTrue(remaining.isEmpty, "Confirmed exact cleanup must settle covered legacy siblings")
+                let finalized = try await f.store.livePhotoOperation(id: sibling.id)
+                XCTAssertEqual(finalized?.creationEvidence, .notSubmitted, "Reusing a target is not a new creation")
+            }
+        }
+    }
+    func testResourceOrRevisionMismatchAfterVerificationStillPreventsRetirement() async throws {
+        for changedRevision in [true, false] {
+            let f = try await completionFixture(photosOnly: true); defer { try? FileManager.default.removeItem(at: f.root) }
+            let c = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
+            _ = try await c.advanceNext(now: Date()); _ = try await c.advanceNext(now: Date())
+            if changedRevision {
+                let changed = livePhotoAsset(context: f.photos.context, id: "old-photo", revision: "r2")
+                await f.photos.replace(changed, bytes: 1)
+                var snapshot = knownLivePhotoSnapshot(); snapshot.revision = "r2"
+                await f.photos.setSnapshot(snapshot, assetID: "old-photo")
+            } else {
+                let targets = try await f.photos.livePhotoAssets(assetIDs: ["complete"], context: f.photos.context)
+                await f.photos.replace(try XCTUnwrap(targets.first), bytes: 2)
+            }
+            _ = try await c.advanceNext(now: Date())
+            let retires = await f.photos.retires; XCTAssertEqual(retires, 0)
+            let old = try await f.photos.livePhotoAssets(assetIDs: ["old-photo", "old-motion"], context: f.photos.context)
+            XCTAssertEqual(old.count, 2)
+        }
+    }
+    func testConfirmedPartialCleanupLetsLegacySiblingRetireOnlyRemainingComponent() async throws {
+        let f = try await completionFixture(photosOnly: true); defer { try? FileManager.default.removeItem(at: f.root) }
+        let c = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
+        _ = try await c.advanceNext(now: Date()); _ = try await c.advanceNext(now: Date())
+        let existing = try await f.store.loadLivePhotoOperationsForRecovery()
+        var old = try XCTUnwrap(existing.first)
+        old.deferralReason = .protectedInformation; old.nextRetryAt = .distantFuture
+        _ = try await f.store.saveLivePhotoOperation(old, expectedStage: .readyToRetire)
+        let assets = try await f.photos.livePhotoAssets(assetIDs: ["complete"], context: f.photos.context)
+        let target = try XCTUnwrap(assets.first)
+        var partial = old; partial.id = UUID(); partial.photo = target.resources[0]; partial.motion = target.resources[1]
+        partial.creationEvidence = .notSubmitted; partial.reusedTarget = true; partial.oldAssetIDs = ["old-photo"]
+        partial.equivalentResources = [old.photo, old.motion] + target.resources
+        let reserved = try await f.store.reserveLivePhotoOperation(partial); XCTAssertTrue(reserved)
+        let began = try await f.store.beginLivePhotoRetirement(operationID: partial.id, assetIDs: ["old-photo"]); XCTAssertTrue(began)
+        try await f.photos.retireLivePhotoComponents(assetIDs: ["old-photo"], expectedGeneration: 0, beforeMutation: { true })
+        try f.store.recordLivePhotoChanges(context: f.photos.context, changed: [], deleted: ["old-photo"])
+        try await f.store.confirmLivePhotoRetirement(operationID: partial.id)
+        let pending = try await f.store.livePhotoOperation(id: old.id)
+        XCTAssertEqual(pending?.oldAssetIDs, ["old-motion"])
+        XCTAssertEqual(pending?.creationEvidence, .confirmed)
+        // Legacy versions confirmed the smaller operation without advancing
+        // the overlapping record. Recovery must not write that stale payload back.
+        _ = try await f.store.saveLivePhotoOperation(old, expectedStage: .readyToRetire)
+        try await c.recover()
+        let recovered = try await f.store.livePhotoOperation(id: old.id)
+        XCTAssertEqual(recovered?.oldAssetIDs, ["old-motion"])
+        for _ in 0..<5 { _ = try await c.advanceNext(now: Date(), refreshDiscovery: false) }
+        let leftovers = try await f.photos.livePhotoAssets(assetIDs: ["old-photo", "old-motion"], context: f.photos.context)
+        XCTAssertTrue(leftovers.isEmpty)
+        let remaining = try await f.store.loadLivePhotoOperationsForRecovery(); XCTAssertTrue(remaining.isEmpty)
+        let group = try await f.store.livePhotoGroup(context: f.photos.context, contentIdentifier: "pair")
+        XCTAssertEqual(group?.deleted, false)
+        let creates = await f.photos.creates, retires = await f.photos.retires
+        XCTAssertEqual(creates, 1); XCTAssertEqual(retires, 2)
+    }
+    func testPendingPhotosMemberIsReservedOnceWhileSameGroupReviewWaits() async throws {
+        let f = try await completionFixture(photosOnly: true); defer { try? FileManager.default.removeItem(at: f.root) }
+        let c = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata(), sourceAdmission: { _ in true })
+        _ = try await c.advanceNext(now: Date()); _ = try await c.advanceNext(now: Date())
+        let newcomer = livePhotoAsset(context: f.photos.context, id: "new-photo")
+        await f.photos.add(newcomer)
+        try await f.store.enqueueLivePhotoAssets(context: f.photos.context, assets: [newcomer])
+        try await f.store.recordLivePhotoInventoryResult(context: f.photos.context, assetID: newcomer.assetID, revision: newcomer.revision,
+            observations: [.init(resource: newcomer.resources[0], inspection: .identified(.init(contentIdentifier: "pair", role: .photo)))], retryPolicy: .requiresAttention)
+        try f.store.recordLivePhotoChanges(context: f.photos.context, changed: ["old-motion"], deleted: [], deferCompleted: true)
+        for _ in 0..<4 { _ = try await c.advanceNext(now: Date()) }
+        let pending = try await f.store.loadLivePhotoOperationsForRecovery()
+        XCTAssertEqual(pending.filter { $0.stage == .planned }.count, 1, "Repeated discovery owns this unhandled Photos member only once")
+        let later = try await appendCompletionSource(store: f.store, sourceID: f.sourceID, filename: "later.jpg", kind: .image)
+        try await c.observeDirectory(sourceID: f.sourceID, relativeDirectory: "", fileIDs: [later])
+        let sourceReserved = try await f.store.livePhotoMemberIsReserved(id: later)
+        XCTAssertTrue(sourceReserved, "Photos-only ownership must not swallow a newly discovered source member")
+        let changed = livePhotoAsset(context: f.photos.context, id: newcomer.assetID, revision: "r2")
+        await f.photos.replace(changed, bytes: 1)
+        try await f.store.enqueueLivePhotoAssets(context: f.photos.context, assets: [changed])
+        try await f.store.recordLivePhotoInventoryResult(context: f.photos.context, assetID: changed.assetID, revision: changed.revision,
+            observations: [.init(resource: changed.resources[0], inspection: .identified(.init(contentIdentifier: "pair", role: .photo)))], retryPolicy: .requiresAttention)
+        _ = try await c.advanceNext(now: Date())
+        let revised = try await f.store.loadLivePhotoOperationsForRecovery()
+        XCTAssertTrue(revised.contains { $0.discoveryResources?.contains(changed.resources[0]) == true })
+    }
+    func testConfirmedRetirementDoesNotSettleUncoveredSiblingEvidence() async throws {
+        for mismatch in ["target", "revision", "resource", "discovery-only"] {
+            let f = try await completionFixture(photosOnly: true); defer { try? FileManager.default.removeItem(at: f.root) }
+            let c = LivePhotoCoordinator(store: f.store, photos: f.photos, metadata: CompletionMetadata())
+            _ = try await c.advanceNext(now: Date()); _ = try await c.advanceNext(now: Date())
+            let existing = try await f.store.loadLivePhotoOperationsForRecovery()
+            let owner = try XCTUnwrap(existing.first)
+            let targets = try await f.photos.livePhotoAssets(assetIDs: ["complete"], context: f.photos.context)
+            let target = try XCTUnwrap(targets.first)
+            var sibling = owner; sibling.id = UUID(); sibling.photo = target.resources[0]; sibling.motion = target.resources[1]
+            sibling.creationEvidence = .notSubmitted; sibling.reusedTarget = true; sibling.oldAssetIDs = ["old-photo"]
+            sibling.equivalentResources = [owner.photo]; sibling.discoveryResources = [owner.photo]
+            switch mismatch {
+            case "target":
+                sibling.targetID = "different-target"; sibling.verification?.assetID = "different-target"
+            case "revision":
+                sibling.oldSnapshots["old-photo"]?.revision = "r2"
+                sibling.equivalentResources = [.photos(contextID: f.photos.context.id, assetID: "old-photo", resourceKey: "original", revision: "r2")]
+            case "resource":
+                sibling.equivalentResources = [.photos(contextID: f.photos.context.id, assetID: "old-photo", resourceKey: "different-resource", revision: "r1")]
+            default: sibling.equivalentResources = []
+            }
+            let reserved = try await f.store.reserveLivePhotoOperation(sibling); XCTAssertTrue(reserved)
+            let began = try await f.store.beginLivePhotoRetirement(operationID: owner.id, assetIDs: owner.oldAssetIDs); XCTAssertTrue(began)
+            try await f.photos.retireLivePhotoComponents(assetIDs: owner.oldAssetIDs, expectedGeneration: 0, beforeMutation: { true })
+            try await f.store.confirmLivePhotoRetirement(operationID: owner.id)
+            let remaining = try await f.store.livePhotoOperation(id: sibling.id)
+            XCTAssertEqual(remaining?.stage, .readyToRetire, mismatch)
+            XCTAssertEqual(remaining?.oldAssetIDs, ["old-photo"], mismatch)
+            XCTAssertEqual(remaining?.retirementEvidence, .notSubmitted, mismatch)
+            XCTAssertNil(remaining?.supersededByOperationID, mismatch)
+        }
     }
     func testUnknownOrChangedTitlesDoNotPreventVerifiedRetirement() async throws {
         for unknownTitle in [true, false] {
@@ -760,6 +1083,8 @@ actor CompletionPhotos: LivePhotoPhotosGateway {
     func rejectSnapshotsAfterRawRead() { rejectSnapshotAfterRead = true; rawReadSinceTrap = false }
     func allowSnapshots() { rejectSnapshotAfterRead = false }
     var rawValidity: LivePhotoResourceValidity?
+    var verificationHook: (@Sendable () async throws -> Void)?
+    func onVerification(_ hook: @escaping @Sendable () async throws -> Void) { verificationHook = hook }
     func useRawValidity(_ value: LivePhotoResourceValidity?) { rawValidity = value }
     func failRawRead(_ error: Error?) { rawFailure = error }
     func useEncodedFixtures(bytes: Int) { encodedFixtureBytes = bytes }
@@ -787,6 +1112,12 @@ actor CompletionPhotos: LivePhotoPhotosGateway {
         }
     }
     var unknownCaption = false, titles = [String: PreservedField<String>]()
+    var snapshots = [String: LivePhotoPreservationSnapshot]()
+    func setSnapshot(_ snapshot: LivePhotoPreservationSnapshot, assetID: String) { snapshots[assetID] = snapshot }
+    var resourceFiles = [String: URL]()
+    func setResourceFile(_ url: URL, assetID: String) { resourceFiles[assetID] = url }
+    var ordinaryCreates = [String](), allowOrdinaryCreates = false
+    func allowOrdinaryImports() { allowOrdinaryCreates = true }
     var retirementDeferrals = 0
     func deferNextRetirement() { retirementDeferrals += 1 }
     func verifyLivePhotoContext(context: LibraryContext, anchorAssetIDs: [String], allowUnanchored: Bool) async throws -> Bool { context == self.context }
@@ -825,7 +1156,23 @@ actor CompletionPhotos: LivePhotoPhotosGateway {
         } else { try onPlaceholder("complete"); addComplete() }
         if let gate = createGate { createGate = nil; await gate.hold() }; return "complete"
     }
-    func verifyLivePhoto(assetID: String, operation: LivePhotoOperation) async throws -> LivePhotoVerification { events.append("verify"); return .init(assetID: assetID, revision: "r1", passed: true, details: ["fake verified native content"]) }
+    func verifyLivePhoto(assetID: String, operation: LivePhotoOperation) async throws -> LivePhotoVerification {
+        events.append("verify")
+        if let hook = verificationHook { verificationHook = nil; try await hook() }
+        return .init(assetID: assetID, revision: "r1", passed: true, details: ["fake verified native content"])
+    }
+    func verifyLivePhotoWithEvidence(assetID: String, operation: LivePhotoOperation) async throws -> LivePhotoVerificationEvidence {
+        let verification = try await verifyLivePhoto(assetID: assetID, operation: operation)
+        guard let descriptor = assets.first(where: { $0.assetID == assetID }) else { return .init(verification: verification) }
+        let observations = descriptor.resources.enumerated().compactMap { index, ref -> LivePhotoObservation? in
+            guard let kind = descriptor.resourceKinds[index] else { return nil }
+            return .init(resource: ref, inspection: .identified(.init(contentIdentifier: operation.contentIdentifier,
+                role: kind == .image ? .photo : .motion, stillImageTime: kind == .video ? 0.5 : nil, hasAudio: kind == .video ? false : nil)))
+        }
+        let validity = rawValidity ?? LivePhotoResourceValidity(validate: { true }, release: {})
+        return .init(verification: verification, descriptor: descriptor, observations: observations,
+            validities: Array(repeating: validity, count: observations.count))
+    }
     func retireLivePhotoComponents(assetIDs: [String], expectedGeneration: Int, beforeMutation: @escaping @Sendable () throws -> Bool) async throws {
         guard try beforeMutation() else { throw PhotosAdmissionDeferred() }
         if retirementDeferrals > 0 { retirementDeferrals -= 1; throw PhotosAdmissionDeferred() }
@@ -838,7 +1185,7 @@ actor CompletionPhotos: LivePhotoPhotosGateway {
     }
     func livePhotoAssets(assetIDs: [String], context: LibraryContext) async throws -> [LivePhotoAssetDescriptor] { assets.filter { assetIDs.contains($0.assetID) } }
     func livePhotoPreservationSnapshot(assetID: String, context: LibraryContext) async throws -> LivePhotoPreservationSnapshot {
-        var value = knownLivePhotoSnapshot()
+        var value = snapshots[assetID] ?? knownLivePhotoSnapshot()
         if unknownTitle { value.title = .unknown }
         if let title = titles[assetID] { value.title = title }
         if unknownCaption { value.caption = .unknown }
@@ -849,6 +1196,7 @@ actor CompletionPhotos: LivePhotoPhotosGateway {
         rawReadCount += 1
         if let rawFailure { throw rawFailure }
         if let gate = rawGate { rawGate = nil; await gate.hold() }
+        if let id = ref.assetID, let url = resourceFiles[id] { return .init(url: url, validity: rawValidity) }
         let kind: MediaKind = ref.key.contains("motion") ? .video : .image
         if let count = encodedSizes[ref.assetID ?? ""] ?? encodedFixtureBytes {
             let bytes = Int64(count)
@@ -864,7 +1212,20 @@ actor CompletionPhotos: LivePhotoPhotosGateway {
     }
     func resourcesEqual(_ lhs: LivePhotoResourceRef, _ rhs: LivePhotoResourceRef, budget: LivePhotoResourceBudget) async throws -> Bool { true }
     func reconcile(placeholder: String?) async throws -> ImportEvidence { assets.contains { $0.assetID == placeholder } ? .found(identifier: placeholder!) : .unknown }
-    func create(fileURL: URL, kind: MediaKind, expectedGeneration: Int, onPlaceholder: @escaping @Sendable (String) throws -> Void) async throws -> String { throw PhotosAdmissionDeferred() }
+    func create(fileURL: URL, kind: MediaKind, expectedGeneration: Int, onPlaceholder: @escaping @Sendable (String) throws -> Void) async throws -> String {
+        ordinaryCreates.append(fileURL.lastPathComponent)
+        guard allowOrdinaryCreates, expectedGeneration == generation else { throw PhotosAdmissionDeferred() }
+        let id = "ordinary-\(ordinaryCreates.count)"
+        try onPlaceholder(id); add(livePhotoAsset(context: context, id: id, kind: kind))
+        resourceFiles[id] = fileURL
+        return id
+    }
+    func create(fileURL: URL, kind: MediaKind, expectedGeneration: Int,
+                beforeMutation: @escaping @Sendable () throws -> Bool,
+                onPlaceholder: @escaping @Sendable (String) throws -> Void) async throws -> String {
+        guard try beforeMutation() else { throw PhotosAdmissionDeferred() }
+        return try await create(fileURL: fileURL, kind: kind, expectedGeneration: expectedGeneration, onPlaceholder: onPlaceholder)
+    }
     func livePhotoAssetCatalog(session: PhotosCatalogSession, offset: Int, limit: Int) async throws -> LivePhotoAssetPage { liveCatalogCalls += 1; return .init(context: context, generation: 0, assets: assets, nextOffset: nil) }
     func representationCatalog(offset: Int, limit: Int, expectedGeneration: Int) async throws -> RepresentationPage { .init(context: context, generation: 0, descriptors: [], nextOffset: nil) }
     nonisolated func changes() -> AsyncStream<PhotosIndexChange> { AsyncStream { $0.finish() } }

@@ -417,9 +417,12 @@ final class PhotoKitContractTests: XCTestCase {
         let neutralRows = rows.rows
         let causeRows = neutralRows.filter { $0["phase"] == "index-cause" }
         let timingRows = neutralRows.filter { $0["phase"] == "index-window-summary" }
+        let deliveryRows = neutralRows.filter { $0["phase"] == "photos-change-delivery" }
+        XCTAssertEqual(deliveryRows.count, 1, "Sticky promotion logs its root cause, not every subsequent event")
+        XCTAssertEqual(deliveryRows.first?["reason"], "no-subscriber")
         XCTAssertEqual(causeRows.count, 3840, "four changed assets per fixed window, with no per-event operation summary")
         XCTAssertEqual(timingRows.count, 960, "one aggregate per 30-second window over eight hours")
-        XCTAssertEqual(neutralRows.count - causeRows.count - timingRows.count, 8640, "existing phases retain their original bounded volume")
+        XCTAssertEqual(neutralRows.count - causeRows.count - timingRows.count - deliveryRows.count, 8640, "existing phases retain their original bounded volume")
         XCTAssertEqual(timingRows.reduce(0) { $0 + (Int($1["cause.live"] ?? "0") ?? 0) }, 3840,
             "full cause counts survive detail sampling")
         XCTAssertEqual(neutralRows.filter { $0["phase"] == "photos-live-neutral" }.count, 1920)
@@ -1400,6 +1403,38 @@ final class PhotoKitContractTests: XCTestCase {
         }
     }
 
+    func testHistoryPureInsertionPreservesReceiptAndActiveOriginalTicket() async throws {
+        for mode in ["inserted", "updated", "deleted", "insert-and-update"] {
+            let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
+            let db = root.appendingPathComponent("isolated.sqlite"), store = try SyncStore(url: db), lifecycle = FakePhotoKitLifecycle()
+            let reader = LivePhotoRawResourceReader(requester: BufferedLivePhotoRequester(chunks: [Data([1, 2, 3])]), storage: .init(root: root.appendingPathComponent("raw")))
+            let gateway = PhotoKitGateway(lifecycle: lifecycle, livePhotoRawReader: reader, livePhotoResourceIsCurrent: { _ in true })
+            gateway.attachIndexStore(store)
+            let priorValue = try await gateway.contextCheckpoint(), prior = try XCTUnwrap(priorValue)
+            _ = try store.consumeLivePhotoHistoryRecord(context: prior.context, expectedVersion: 0, token: Data([1]), changed: [], deleted: [])
+            let source = try await store.registerSource(url: root), stamp = FileStamp(size: 1, modifiedNanoseconds: 1)
+            let file = SourceFile(sourceID: source, relativePath: "owned.jpg", url: root.appendingPathComponent("owned.jpg"), stamp: stamp, metadata: media("owned.jpg"))
+            let fileID = try await store.save(file, decision: .importNew), attempt = UUID()
+            try await store.saveLivePhotoObservation(.init(resource: .source(fileID: fileID, stamp: stamp), inspection: .noIdentifier))
+            try await store.beginAttempt(fileID: fileID, attemptID: attempt)
+            try store.checkpointPlaceholder(fileID: fileID, attemptID: attempt, identifier: "asset")
+            try store.bindOwnImportPlaceholder("asset", context: prior.context)
+            try await store.markImported(fileID: fileID, attemptID: attempt, identifier: "asset")
+            let asset = livePhotoAsset(context: prior.context, id: "asset")
+            try await store.enqueueLivePhotoAssets(context: prior.context, assets: [asset])
+            let lease = try await gateway.readLivePhotoResource(asset.resources[0], purpose: .completion, budget: .init())
+            lifecycle.persistentToken = 2
+            lifecycle.replayInsertedIDs = mode == "inserted" || mode == "insert-and-update" ? ["asset"] : []
+            lifecycle.replayUpdatedIDs = mode == "updated" || mode == "insert-and-update" ? ["asset"] : []
+            lifecycle.replayDeletedIDs = mode == "deleted" ? ["asset"] : []
+            let nextValue = try await gateway.contextCheckpoint(), next = try XCTUnwrap(nextValue)
+            _ = try await gateway.coverPersistentHistory(from: prior, through: next)
+            if mode == "inserted" { XCTAssertNoThrow(try lease.validity?.requireCurrent()) }
+            else { XCTAssertThrowsError(try lease.validity?.requireCurrent()) }
+            XCTAssertEqual(try engineSQLInteger("SELECT COUNT(*) FROM live_photo_inventory_item WHERE status='sourceKnown'", at: db), mode == "inserted" ? 1 : 0, mode)
+        }
+    }
+
     func testHistoryScopeRecoveryForcesFreshAllMediaCatalogAfterCrashOrCachedSnapshot() async throws {
         for restart in [false, true] {
             let f = try continuityFixture(); defer { try? FileManager.default.removeItem(at: f.root) }
@@ -2058,19 +2093,21 @@ private final class FakePhotoKitLifecycle: PhotoKitLifecycle, @unchecked Sendabl
     var replayContentChangeIDs = ["page0"]
     var replayDeletedIDs = [String]()
     var replayUpdatedIDs = [String]()
+    var replayInsertedIDs = [String]()
     var replayError: Error?
     var replayEvent: PhotosIndexChange?
     func archivedChangeToken() throws -> Data? { providesToken ? Data([persistentToken]) : nil }
-    func replayLivePhotoChanges(_ token: Data, onRecord: (Data?, [String], [String]) throws -> Void) throws -> Bool {
+    func replayLivePhotoChanges(_ token: Data, onRecord: (Data?, [String], [String], Set<String>) throws -> Void) throws -> Bool {
         if let replayError, !ignoreVisualReplayErrorForLP { throw replayError }
         liveReplayedTokens.append(token.first ?? 0)
         if let records = liveHistoryRecords {
             for (endpoint, changed, deleted) in records where endpoint > (token.first ?? 0) {
                 if endpoint == liveHistoryFailureAt { throw PhotoKitGatewayError.libraryUnavailable }
-                try onRecord(Data([endpoint]), changed, deleted)
+                try onRecord(Data([endpoint]), changed, deleted, [])
             }
         } else if (token.first ?? 0) < persistentToken {
-            try onRecord(Data([persistentToken]), replayUpdatedIDs, replayDeletedIDs)
+            try onRecord(Data([persistentToken]), Array(Set(replayUpdatedIDs + replayInsertedIDs)), replayDeletedIDs,
+                Set(replayInsertedIDs).subtracting(replayUpdatedIDs).subtracting(replayDeletedIDs))
         }
         afterLivePhotoReplay?()
         return completeReplay

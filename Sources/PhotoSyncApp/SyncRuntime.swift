@@ -1023,6 +1023,7 @@ actor SyncRuntime {
     private func runAdvancedWork(_ graph: AdvancedRuntimeGraph, reconcile: Bool, reconciliationReason: String) async {
         let previousReady = publishedProgress?.state == .ready
         let memoryLimitWasCurrent = imageMemoryLimitIsCurrent
+        var reconciliationFailed = false
         if eligibleForWork {
             if reconcile {
                 logger?.log(["phase": "index-trigger", "trigger": "runtime-reconcile", "reason": reconciliationReason])
@@ -1030,12 +1031,15 @@ actor SyncRuntime {
                     if reconciliationReason == "periodic" { try await graph.coordinator.reconcileIfNeeded() }
                     else { try await graph.coordinator.reconcile() }
                 }
-                catch is CancellationError { /* Paused before another catalog page. */ }
-                catch { logger?.log(["phase": "index-reconcile", "result": "waiting", "error": String(describing: error)]) }
+                catch is CancellationError { reconciliationFailed = true }
+                catch {
+                    reconciliationFailed = true
+                    logger?.log(["phase": "index-reconcile", "result": "waiting", "continuation": "next-wake", "error": String(describing: error)])
+                }
             }
             // A memory change waits only for image analysis. Catalog and source
             // recovery keep progressing even if an old physical reader is stalled.
-            if eligibleForImageWork, imageMemoryLimitIsCurrent,
+            if !reconciliationFailed, eligibleForImageWork, imageMemoryLimitIsCurrent,
                await graph.coordinator.hasDueWork(now: now()), eligibleForImageWork, imageMemoryLimitIsCurrent {
                 await graph.coordinator.processDueWork(now: now())
             }
@@ -1085,11 +1089,11 @@ actor SyncRuntime {
         // A change delivered while busy is coalesced into one fresh batch. Zero legacy
         // reopens never marks that durable queue complete; the next existing tick retries it.
         // Metadata-only drain passes do not schedule themselves again while waiting.
-        if memoryChangeCanResume || changePending || pendingFullChangeSerial != nil || indexEventPending { await tick() }
+        if !reconciliationFailed && (memoryChangeCanResume || changePending || pendingFullChangeSerial != nil || indexEventPending) { await tick() }
         // A source request remains pending through model backoff, but cannot wake
         // its own unavailable prerequisite. The existing external tick/manual retry
         // retries the model; independent Live Photo slices still advance normally.
-        else if pendingAdvancedScan && round == nil && !modelPreparationDeferred { await tick(includeAdvanced: false) }
+        else if !reconciliationFailed && pendingAdvancedScan && round == nil && !modelPreparationDeferred { await tick(includeAdvanced: false) }
     }
 }
 

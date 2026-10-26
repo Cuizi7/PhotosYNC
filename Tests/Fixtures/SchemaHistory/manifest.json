@@ -96,6 +96,14 @@
       "path": "v12.sql",
       "sha256": "b6e7467007ffd392b0d22101280dcca64508719d4656351ebf42a644fa62254c",
       "kind": "published"
+    },
+    {
+      "version": 13,
+      "ref": "v0.3.0-beta10",
+      "commit": "109f4ad2e91856589792efe603af8b09f9df780c",
+      "path": "v13.sql",
+      "sha256": "35cd1e362b3a04d6660b4df17ac1e76ccebfc45b26b65f6c5880e1a956b7b309",
+      "kind": "published"
     }
   ]
 }

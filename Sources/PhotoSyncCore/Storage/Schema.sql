@@ -94,7 +94,7 @@ ALTER TABLE fingerprint_task ADD COLUMN failure_kind TEXT CHECK(failure_kind IS 
 CREATE TABLE photos_content_change (
  context_id TEXT NOT NULL, context_epoch INTEGER NOT NULL, run_id TEXT NOT NULL,
  asset_id TEXT NOT NULL, generation INTEGER NOT NULL, removed INTEGER NOT NULL,
- content_changed INTEGER NOT NULL,
+ content_changed INTEGER NOT NULL, pure_inserted INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(context_id, context_epoch, run_id, asset_id)
 );
 CREATE INDEX photos_content_change_asset ON photos_content_change(context_id, context_epoch, asset_id, content_changed);
@@ -152,4 +152,12 @@ CREATE TABLE IF NOT EXISTS live_photo_history_cursor (
  context_id TEXT PRIMARY KEY, context_epoch INTEGER NOT NULL, receipt_version INTEGER NOT NULL, token BLOB,
  needs_catalog INTEGER NOT NULL DEFAULT 0
 );
-PRAGMA user_version = 13;
+CREATE TABLE IF NOT EXISTS live_photo_import_receipt (
+ attempt_id TEXT PRIMARY KEY, file_id TEXT NOT NULL REFERENCES file_record(id) ON DELETE CASCADE, source_revision TEXT NOT NULL,
+ media_kind TEXT NOT NULL, content_identifier TEXT, role TEXT, payload BLOB NOT NULL,
+ context_id TEXT, context_epoch INTEGER, asset_id TEXT, confirmed INTEGER NOT NULL DEFAULT 0,
+ valid INTEGER NOT NULL DEFAULT 1, bound_revision TEXT, handled_target_id TEXT
+);
+CREATE INDEX IF NOT EXISTS live_photo_import_asset ON live_photo_import_receipt(context_id,asset_id);
+CREATE INDEX IF NOT EXISTS live_photo_import_identity ON live_photo_import_receipt(context_id,content_identifier);
+PRAGMA user_version = 14;

@@ -129,15 +129,15 @@ protocol PhotoKitLifecycle: Sendable {
     func archivedChangeToken() throws -> Data?
     func replayPersistentChanges(_ token: Data, onChange: (PhotosIndexChange) -> Void, onContentChange: ([String]) -> Void) throws -> Bool
     func replayPersistentChanges(_ token: Data, onChange: (PhotosIndexChange) -> Void, onContentChange: ([String]) -> Void, onClassifiedChanges: ([String], [String]) throws -> Void) throws -> Bool
-    func replayLivePhotoChanges(_ token: Data, onRecord: (Data?, [String], [String]) throws -> Void) throws -> Bool
+    func replayLivePhotoChanges(_ token: Data, onRecord: (Data?, [String], [String], Set<String>) throws -> Void) throws -> Bool
 }
 
 extension PhotoKitLifecycle {
     // Older test adapters may lack per-record endpoints: retain obligations but
     // never manufacture a consumption cursor from a sampled token.
-    func replayLivePhotoChanges(_ token: Data, onRecord: (Data?, [String], [String]) throws -> Void) throws -> Bool {
+    func replayLivePhotoChanges(_ token: Data, onRecord: (Data?, [String], [String], Set<String>) throws -> Void) throws -> Bool {
         try replayPersistentChanges(token, onChange: { _ in }, onContentChange: { _ in },
-            onClassifiedChanges: { try onRecord(nil, $0, $1) })
+            onClassifiedChanges: { try onRecord(nil, $0, $1, []) })
     }
     func attachLivePhotoInventory(store: SyncStore, context: @escaping @Sendable () -> LibraryContext) {}
     func replayPersistentChanges(_ token: Data, onChange: (PhotosIndexChange) -> Void, onContentChange: ([String]) -> Void,
@@ -209,7 +209,9 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
         self.indexDiagnostics = context; self.diagnostics = { context.observation($0) }
         self.representationReader = representationReader
         self.catalogBatchSize = catalogBatchSize
-        changeChannel = PhotosIndexChangeChannel(capacity: max(1, catalogBatchSize))
+        changeChannel = PhotosIndexChangeChannel(capacity: max(1, catalogBatchSize)) { reason in
+            context.emit(["phase": "photos-change-delivery", "event": "full-required", "reason": reason])
+        }
         self.lifecycle = lifecycle
         photoLibrary = nil
         super.init()
@@ -226,7 +228,9 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
         self.indexDiagnostics = context; self.diagnostics = { context.observation($0) }
         self.representationReader = representationReader
         self.catalogBatchSize = catalogBatchSize
-        changeChannel = PhotosIndexChangeChannel(capacity: max(1, catalogBatchSize))
+        changeChannel = PhotosIndexChangeChannel(capacity: max(1, catalogBatchSize)) { reason in
+            context.emit(["phase": "photos-change-delivery", "event": "full-required", "reason": reason])
+        }
         self.lifecycle = lifecycle
         photoLibrary = observedLibrary
         super.init()
@@ -376,10 +380,14 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
     }
 
     public func verifyLivePhoto(assetID: String, operation: LivePhotoOperation) async throws -> LivePhotoVerification {
+        try await verifyLivePhotoWithEvidence(assetID: assetID, operation: operation).verification
+    }
+
+    public func verifyLivePhotoWithEvidence(assetID: String, operation: LivePhotoOperation) async throws -> LivePhotoVerificationEvidence {
         guard let descriptor = try await livePhotoAssets(assetIDs: [assetID], context: operation.context).first else { throw PhotosRepresentationError.unavailable }
         guard descriptor.isLivePhoto, descriptor.resourceKinds.filter({ $0 == .image }).count == 1, descriptor.resourceKinds.filter({ $0 == .video }).count == 1,
               let photoIndex = descriptor.resourceKinds.firstIndex(where: { $0 == .image }), let motionIndex = descriptor.resourceKinds.firstIndex(where: { $0 == .video }) else {
-            return .init(assetID: assetID, revision: descriptor.revision, passed: false, details: ["缺少原生 LIVE 类型或原始双资源"])
+            return .init(verification: .init(assetID: assetID, revision: descriptor.revision, passed: false, details: ["缺少原生 LIVE 类型或原始双资源"]))
         }
         let photo = try await readLivePhotoResource(descriptor.resources[photoIndex], purpose: .completion, budget: .shared)
         let motion = try await readLivePhotoResource(descriptor.resources[motionIndex], purpose: .completion, budget: .shared)
@@ -387,7 +395,7 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
         let p = try await reader.inspect(resource: photo, kind: .image), m = try await reader.inspect(resource: motion, kind: .video)
         guard case .identified(let pi) = p, case .identified(let mi) = m,
               pi.role == .photo, mi.role == .motion, pi.contentIdentifier == operation.contentIdentifier, mi.contentIdentifier == operation.contentIdentifier,
-              mi.stillImageTime != nil else { return .init(assetID: assetID, revision: descriptor.revision, passed: false, details: ["原始资源身份或静态帧位置不一致"]) }
+              mi.stillImageTime != nil else { return .init(verification: .init(assetID: assetID, revision: descriptor.revision, passed: false, details: ["原始资源身份或静态帧位置不一致"])) }
         let size: CGSize = try await livePhotoRawReader.executor.executeAsync(sourceID: UUID()) {
             try await withCheckedThrowingContinuation { continuation in
                 let result = LivePhotoObjectResult { continuation.resume(with: $0) }
@@ -413,8 +421,16 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
         let duration = videoFacts.duration, videoValid = videoFacts.valid
         guard let current = try await livePhotoAssets(assetIDs: [assetID], context: operation.context).first, current == descriptor else { throw PhotoKitGatewayError.libraryChanged }
         let valid = size.width > 0 && size.height > 0 && duration.isFinite && duration > 0 && videoValid
-        return .init(assetID: assetID, revision: descriptor.revision, passed: valid,
+        let verification = LivePhotoVerification(assetID: assetID, revision: descriptor.revision, passed: valid,
                      details: ["原生 LIVE 与照片/配套视频角色已确认", "双资源配对身份与实际 still-image-time 已确认", "原生播放对象尺寸：\(Int(size.width))×\(Int(size.height))", "视频时长和方向：\(duration)，有效：\(videoValid)", "音轨存在：\(mi.hasAudio == true)"])
+        guard let photoValidity = photo.validity, let motionValidity = motion.validity else {
+            return .init(verification: verification)
+        }
+        try photoValidity.requireCurrent(); try motionValidity.requireCurrent()
+        return .init(verification: verification, descriptor: descriptor,
+            observations: [.init(resource: descriptor.resources[photoIndex], inspection: p),
+                           .init(resource: descriptor.resources[motionIndex], inspection: m)],
+            validities: [photoValidity, motionValidity])
     }
 
     public func candidateSnapshot() async throws -> PhotosCandidateSnapshot {
@@ -786,16 +802,16 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
         }
         guard let token = cursor.token ?? legacy?.archivedChangeToken else { try rebase(); return false }
         do {
-        let complete = try lifecycle.replayLivePhotoChanges(token) { [state, diagnostics] endpoint, changed, deleted in
+        let complete = try lifecycle.replayLivePhotoChanges(token) { [state, diagnostics] endpoint, changed, deleted, inserted in
             guard lifecycle.currentAccess() == .authorized, lifecycle.isAvailable(), state.snapshot().context == context else { throw PhotoKitGatewayError.libraryChanged }
             let started = ProcessInfo.processInfo.systemUptime
-            state.invalidateActiveReads(Set(changed + deleted), livePhotoOnly: true)
+            state.invalidateActiveReads(Set(changed).subtracting(inserted).union(deleted), livePhotoOnly: true)
             if let endpoint {
                 cursor.version = try store.consumeLivePhotoHistoryRecord(context: context, expectedVersion: cursor.version,
-                    token: endpoint, changed: changed, deleted: deleted)
+                    token: endpoint, changed: changed, deleted: deleted, inserted: inserted)
                 cursor.token = endpoint
             } else {
-                try store.recordLivePhotoChanges(context: context, changed: changed, deleted: deleted, deferCompleted: true)
+                try store.recordLivePhotoChanges(context: context, changed: changed, deleted: deleted, deferCompleted: true, inserted: inserted)
             }
             diagnostics(["phase": "live-photo-history", "event": "record-consumed", "changed": String(changed.count),
                 "deleted": String(deleted.count), "cursorAdvanced": String(endpoint != nil),
@@ -936,15 +952,22 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
 
         guard mutationSlot.acquire() else { throw PhotosAdmissionDeferred() }
         defer { mutationSlot.release() }
+        let mutationContext = state.snapshot().context
+        let submissionID = UUID()
+        var committed = false
+        defer { if !committed { state.abandonOwnImportSubmission(submissionID) } }
         let guardCheck = PhotoKitMutationGuard(beforeMutation)
         let result: PhotoKitSubmissionResult
         do {
             result = try await lifecycle.submit(
                 PhotoKitCreateCommand(fileURL: fileURL, kind: kind, shouldMoveFile: false),
                 beforeMutation: { [state, lifecycle] in
-                    guardCheck.check() && !state.durableLivePhotoMutationIsUnknown() && lifecycle.currentAccess() == .authorized && lifecycle.isAvailable() && state.isReady(generation: generation)
+                    guardCheck.check() && !state.durableLivePhotoMutationIsUnknown() && lifecycle.currentAccess() == .authorized && lifecycle.isAvailable() && state.isReady(generation: generation) && state.snapshot().context == mutationContext
                 },
-                onPlaceholder: onPlaceholder
+                onPlaceholder: { [state] identifier in
+                    try onPlaceholder(identifier)
+                    try state.bindOwnImportPlaceholder(identifier, context: mutationContext, submissionID: submissionID)
+                }
             )
         } catch {
             if case .checkpointFailed = error as? PhotoKitSubmissionError {
@@ -971,6 +994,7 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
             state.blockAdditions(.checkpointFailed)
             throw PhotoKitGatewayError.checkpointFailed("The placeholder checkpoint failed.")
         case .committed(let identifier):
+            committed = true
             // A successful PhotoKit completion is the durable success signal. Later
             // fetch or permission loss is health evidence that blocks additions only.
             postCommitHealthCheck(identifier: identifier)
@@ -1016,7 +1040,7 @@ public final class PhotoKitGateway: NSObject, LivePhotoPhotosGateway, @unchecked
                     indexDiagnostics.recordTiming(stage: "photos_live_catalog_persist_wall", seconds: ProcessInfo.processInfo.systemUptime - persistStart)
                     // A large complete scope is durable; stream buffers hold only a wakeup.
                     if delta.changedAssetIDs.count + delta.deletedAssetIDs.count > max(1, catalogBatchSize / 2), state.hasStore {
-                        changeChannel.send(.fullReconcileRequired)
+                        changeChannel.send(.fullReconcileRequired, reason: "durable-batch")
                     } else { changeChannel.send(event) }
                     if knownNeutral {
                         // Diagnostic classification only: the original catalog
@@ -1343,13 +1367,13 @@ private final class SystemPhotoKitLifecycle: @unchecked Sendable, PhotoKitLifecy
     func archivedChangeToken() throws -> Data? {
         try NSKeyedArchiver.archivedData(withRootObject: photoLibrary.currentChangeToken, requiringSecureCoding: true)
     }
-    func replayLivePhotoChanges(_ token: Data, onRecord: (Data?, [String], [String]) throws -> Void) throws -> Bool {
+    func replayLivePhotoChanges(_ token: Data, onRecord: (Data?, [String], [String], Set<String>) throws -> Void) throws -> Bool {
         guard let token = try NSKeyedUnarchiver.unarchivedObject(ofClass: PHPersistentChangeToken.self, from: token) else { return false }
         for change in try photoLibrary.fetchPersistentChanges(since: token) {
             let details = try change.changeDetails(for: .asset)
             let endpoint = try NSKeyedArchiver.archivedData(withRootObject: change.changeToken, requiringSecureCoding: true)
             try onRecord(endpoint, Array(details.updatedLocalIdentifiers.union(details.insertedLocalIdentifiers)).sorted(),
-                Array(details.deletedLocalIdentifiers).sorted())
+                Array(details.deletedLocalIdentifiers).sorted(), details.insertedLocalIdentifiers.subtracting(details.updatedLocalIdentifiers).subtracting(details.deletedLocalIdentifiers))
         }
         return true
     }
@@ -1576,7 +1600,7 @@ private final class PhotoKitCandidateIndex: @unchecked Sendable {
             classificationFinished = true
             onContentChange(changed.filter { !$0.inputUnchanged }.map(\.identifier) + removed.sorted())
             onChange(.incremental(.init(context: context, fromGeneration: generation - 1, toGeneration: generation,
-                changedAssetIDs: (inserted + changed).map(\.identifier).sorted(), deletedAssetIDs: removed.sorted())),
+                changedAssetIDs: (inserted + changed).map(\.identifier).sorted(), deletedAssetIDs: removed.sorted(), insertedAssetIDs: insertedIDs)),
                 inserted.isEmpty && removed.isEmpty && changed.allSatisfy(\.inputUnchanged),
                 Set(changed.filter { $0.livePhotoInputsUnchanged && $0.assetContentChanged == false }.map(\.identifier)))
         }
@@ -1770,11 +1794,21 @@ private final class PhotoKitState: @unchecked Sendable {
         lock.lock(); let store = store; lock.unlock()
         do {
             try store?.recordPhotosChanges(context: delta.context, runID: runID, generation: delta.toGeneration,
-                changed: delta.changedAssetIDs, deleted: delta.deletedAssetIDs, content: [], batchSize: capacity, livePhotoUnchanged: livePhotoUnchanged)
+                changed: delta.changedAssetIDs, deleted: delta.deletedAssetIDs, content: [], batchSize: capacity, livePhotoUnchanged: livePhotoUnchanged, inserted: delta.insertedAssetIDs)
             return true
         } catch { return false }
     }
     private var inventoryUnverified = false
+    func bindOwnImportPlaceholder(_ identifier: String, context expected: LibraryContext, submissionID: UUID) throws {
+        lock.lock(); let store = store, current = context; lock.unlock()
+        guard current == expected else { throw PhotoKitGatewayError.libraryChanged }
+        try store?.bindOwnImportPlaceholder(identifier, context: expected, submissionID: submissionID)
+    }
+    func abandonOwnImportSubmission(_ submissionID: UUID) {
+        lock.lock(); let store = store; lock.unlock()
+        do { try store?.abandonOwnImportSubmission(submissionID) }
+        catch { blockAdditions(.checkpointFailed) }
+    }
     private var pendingChangeDetails = 0
 
     private var reads: [UUID: (assetID: String, valid: Bool, isLivePhoto: Bool)] = [:]
@@ -1842,7 +1876,12 @@ private final class PhotoKitState: @unchecked Sendable {
     func requireInventoryReconciliation(invalidateLivePhotoReads: Bool = true) {
         lock.lock(); revokeObserverContinuityLocked(); inventoryUnverified = true; unknownGeneration = generation; contentChangedIDs.removeAll()
         for (ticket, read) in reads where invalidateLivePhotoReads || !read.isLivePhoto { reads[ticket] = (read.assetID, false, read.isLivePhoto) }
+        let store = store, context = context
         lock.unlock()
+        if invalidateLivePhotoReads {
+            do { try store?.invalidateOwnImportReceipts(context: context) }
+            catch { blockAdditions(.checkpointFailed) }
+        }
     }
     func finishChangeDetails() {
         lock.lock(); pendingChangeDetails -= 1; lock.unlock()

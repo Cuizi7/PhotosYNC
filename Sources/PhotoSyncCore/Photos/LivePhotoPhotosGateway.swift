@@ -15,11 +15,29 @@ public enum LivePhotoResourceReadError: Error, Equatable, Sendable {
     case workingSetLimit
 }
 
+/// Transient read evidence; validity tickets never enter a persisted operation.
+public struct LivePhotoVerificationEvidence: Sendable {
+    public let verification: LivePhotoVerification
+    let descriptor: LivePhotoAssetDescriptor?
+    let observations: [LivePhotoObservation]
+    let validities: [LivePhotoResourceValidity]
+
+    public init(verification: LivePhotoVerification) {
+        self.verification = verification; descriptor = nil; observations = []; validities = []
+    }
+    init(verification: LivePhotoVerification, descriptor: LivePhotoAssetDescriptor,
+         observations: [LivePhotoObservation], validities: [LivePhotoResourceValidity]) {
+        self.verification = verification; self.descriptor = descriptor
+        self.observations = observations; self.validities = validities
+    }
+}
+
 public protocol LivePhotoPhotosGateway: PhotosIndexGateway {
     func createLivePhoto(photoURL: URL, motionURL: URL, photoFilename: String?, motionFilename: String?, preservation: LivePhotoPreservationSnapshot, expectedGeneration: Int,
                          beforeMutation: @escaping @Sendable () throws -> Bool, onPlaceholder: @escaping @Sendable (String) throws -> Void) async throws -> String
     func retireLivePhotoComponents(assetIDs: [String], expectedGeneration: Int, beforeMutation: @escaping @Sendable () throws -> Bool) async throws
     func verifyLivePhoto(assetID: String, operation: LivePhotoOperation) async throws -> LivePhotoVerification
+    func verifyLivePhotoWithEvidence(assetID: String, operation: LivePhotoOperation) async throws -> LivePhotoVerificationEvidence
     func setLivePhotoRecoveryBlocks(_ operationIDs: Set<UUID>) async
 
     func verifyLivePhotoContext(context: LibraryContext, anchorAssetIDs: [String], allowUnanchored: Bool) async throws -> Bool
@@ -39,6 +57,9 @@ public protocol LivePhotoPhotosGateway: PhotosIndexGateway {
 extension LivePhotoPhotosGateway {
     /// Gateways that never retain completed inventory reads need no cleanup.
     public func discardPendingLivePhotoReads() async {}
+    public func verifyLivePhotoWithEvidence(assetID: String, operation: LivePhotoOperation) async throws -> LivePhotoVerificationEvidence {
+        .init(verification: try await verifyLivePhoto(assetID: assetID, operation: operation))
+    }
 }
 
 public final class LivePhotoResourceBudget: @unchecked Sendable {
@@ -340,14 +361,6 @@ private final class LivePhotoResourceStream: @unchecked Sendable {
             trace?.complete(error: terminalError, callbackAt: callbackAt, finalizeSeconds: (trace?.now() ?? callbackAt) - callbackAt)
         }
         call?.resume(with: result)
-    }
-}
-
-extension LivePhotoPreservationSnapshot {
-    public var retirementInformationIsKnown: Bool {
-        creationDate.isKnown && location.isKnown && favorite.isKnown && hidden.isKnown && rating.isKnown &&
-        caption.isKnown && keywords.isKnown && albumIDs.isKnown && hasAdjustments.isKnown &&
-        hasExtraResources.isKnown && isSharedAlbum.isKnown
     }
 }
 

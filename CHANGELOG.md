@@ -1,8 +1,16 @@
 # Changelog
 
-只记录各版本已交付的变化；不把计划或开发测试当作发布。0.3 beta 系列及 0.2.9 为本地交付；GitHub 的 0.2.0–0.2.4 曾因严重缺陷撤下，标签保留。本文件不表示历史资产当前可下载。
+记录版本变化；“未发布”不代表已交付。0.3 beta 系列及 0.2.9 为本地交付；GitHub 的 0.2.0–0.2.4 曾因严重缺陷撤下，标签保留。本文件不表示历史资产当前可下载。
 
-现有包均为 ad-hoc 签名、未公证。升级前正常退出并备份完整 Application Support/PhotoSync（含 WAL/SHM）；当前 schema v13，不支持直接降级。每包的精确源码、验证与校验以 `PhotosYNC.provenance`、`validation/validation.json`、`SHA256SUMS` 为准。
+现有包均为 ad-hoc 签名、未公证。升级前正常退出并备份完整 Application Support/PhotoSync（含 WAL/SHM）；本版使用 schema v14，不支持直接降级。每包的精确源码、验证与校验以 `PhotosYNC.provenance`、`validation/validation.json`、`SHA256SUMS` 为准。
+
+## 0.3.0 beta11 — 2026-10-26 · build 28
+
+- 已配对来源在等待历史复核前预留，避免先单独导入静态图再删除；其他文件继续同步。
+- 完整 Live Photo 验证后，旧单项清理不再受 metadata 差异或未知阻挡；旧保护记录重评一次，合并重叠清理的明确成功证据，继续保留原资源与内容安全检查。
+- 自有普通导入复用来源配对信息，完整 Live Photo 复用输出验证结果，避免重复读取；新增另一半时仍核实原件。
+- 已完成组无新成员时不重开历史识别；对账失败不在同一轮立即重扫，并记录全量对账的触发原因。
+- schema v14 新增提交绑定的识别收据，保留旧成功历史，不猜补旧收据。
 
 ## 0.3.0 beta10 — 2026-10-25 · build 27
 

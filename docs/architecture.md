@@ -26,7 +26,7 @@ PhotosYNC 是 macOS 13+ 菜单栏应用：只读目录 → 识别/判重 → 写
 ## 数据与诊断
 
 - 运行库：`~/Library/Application Support/PhotoSync/sync.sqlite`；日志：同目录 `Logs/`。排查先只读，不用删库恢复进度。
-- 当前 schema **v13**；支持的旧库事务迁移保留历史。同步维护 [Schema.sql](../Sources/PhotoSyncCore/Storage/Schema.sql) 与代码迁移；未知高版本拒绝打开，不支持直接降级。
+- 当前 schema **v14**；支持的旧库事务迁移保留历史，自有导入识别收据不追溯猜补。同步维护 [Schema.sql](../Sources/PhotoSyncCore/Storage/Schema.sql) 与代码迁移；未知高版本拒绝打开，不支持直接降级。
 - SQLite 队列不能等待网络或 PhotoKit。`BUSY/LOCKED` 经有界退避在同一 runtime/store/gateway 恢复；真实存储故障阻断。成功回调后的落库失败仍保留未知/成功证据，不允许重复提交。
 - 待同步请求保留到依赖恢复，但不能在模型不可用时立即自唤醒；使用既有定时/手动重试，独立 Live Photo 工作继续。
 - 四种文件状态、索引表示、Live Photo 操作、UI 状态各有用途，不能相互替代。源码和数据库结构是字段清单，文档只定义边界。

@@ -110,7 +110,7 @@
     "Tests/Fixtures/LivePhotoPortable/media/paired.mov": "29f84a7e3696aa75a92078f12d9b764d1c0f21207afdd4bafebee49b513a28c8",
     "Tests/Fixtures/LivePhotoPortable/media/plain.jpg": "079887f4c4018c60dc4b6eb7482ed74e30642e3614c044b524cb5191c8445cf0",
     "Tests/Fixtures/SchemaHistory/README.md": "39fced8219276e830203caea3623b6e972ce7eb009638529ba266ef99df8044e",
-    "Tests/Fixtures/SchemaHistory/manifest.json": "9c6da498a247d31e9330f0a4f61b79c9434026b664672e8657776bc031c1fe45",
+    "Tests/Fixtures/SchemaHistory/manifest.json": "79ac2cf1d8fa4ca9b3a186d71543ff444489777a7a77d6200299b5add2403a2a",
     "Tests/Fixtures/SchemaHistory/v01.sql": "cd822e39a8fe6eb43c74d3aa782d34752f44cd8e31aec47284c65f7807201a4a",
     "Tests/Fixtures/SchemaHistory/v02.sql": "832fadd25c44c1844de9bc5664e3ee9b9e325989993fcf6bf9ecb412c0526f65",
     "Tests/Fixtures/SchemaHistory/v03.sql": "8b87ac51bfddb438443306353f39512a5b221834ed68c08a04377cf86cab00ba",
@@ -123,6 +123,7 @@
     "Tests/Fixtures/SchemaHistory/v10.sql": "357ae13311a33d96e9e29aa296a204902041c939748f6304aff2ff1554e199a7",
     "Tests/Fixtures/SchemaHistory/v11.sql": "e50930ebaf2cc32fd6cf4693de73ec5921b0695d732a7f3d866993e5f7d9bf1b",
     "Tests/Fixtures/SchemaHistory/v12.sql": "b6e7467007ffd392b0d22101280dcca64508719d4656351ebf42a644fa62254c",
+    "Tests/Fixtures/SchemaHistory/v13.sql": "35cd1e362b3a04d6660b4df17ac1e76ccebfc45b26b65f6c5880e1a956b7b309",
     "Tests/Support/RuntimeScenarios.json": "3213c84d099ecda405428b1fedcaae8a940443f396634109c6f5aa6dbfddf7cb",
     "Tests/UIReview/native-scenarios.json": "5e95b7f674f1354a0b8fc17d3776b4275e0222f3389fea912a68858ad7a09b63"
   },

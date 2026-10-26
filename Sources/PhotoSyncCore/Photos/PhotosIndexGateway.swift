@@ -23,16 +23,19 @@ public struct PhotosIndexDelta: Equatable, Sendable {
     public let toGeneration: Int
     public let changedAssetIDs: [String]
     public let deletedAssetIDs: [String]
+    /// Pure insertions within changedAssetIDs. Unknown callers remain conservative.
+    public let insertedAssetIDs: Set<String>
     public init(context: LibraryContext, fromGeneration: Int, toGeneration: Int,
-                changedAssetIDs: [String], deletedAssetIDs: [String]) {
+                changedAssetIDs: [String], deletedAssetIDs: [String], insertedAssetIDs: Set<String> = []) {
         self.context = context; self.fromGeneration = fromGeneration; self.toGeneration = toGeneration
         self.changedAssetIDs = changedAssetIDs; self.deletedAssetIDs = deletedAssetIDs
+        self.insertedAssetIDs = insertedAssetIDs
     }
     var isValid: Bool {
         fromGeneration >= 0 && toGeneration > fromGeneration &&
         changedAssetIDs.allSatisfy { !$0.isEmpty } && deletedAssetIDs.allSatisfy { !$0.isEmpty } &&
         Set(changedAssetIDs).count == changedAssetIDs.count && Set(deletedAssetIDs).count == deletedAssetIDs.count &&
-        Set(changedAssetIDs).isDisjoint(with: deletedAssetIDs)
+        Set(changedAssetIDs).isDisjoint(with: deletedAssetIDs) && insertedAssetIDs.isSubset(of: Set(changedAssetIDs))
     }
 }
 
@@ -80,7 +83,7 @@ public struct PhotosIndexDeltaBatch: Sendable {
         let selected = Set(ids[offset..<offset + count])
         return .init(context: interval.context, fromGeneration: interval.fromGeneration, toGeneration: interval.toGeneration,
             changedAssetIDs: interval.changedAssetIDs.filter { selected.contains($0) },
-            deletedAssetIDs: interval.deletedAssetIDs.filter { selected.contains($0) })
+            deletedAssetIDs: interval.deletedAssetIDs.filter { selected.contains($0) }, insertedAssetIDs: interval.insertedAssetIDs.intersection(selected))
     }
 }
 
@@ -99,10 +102,12 @@ public struct PhotosCatalogSession: Equatable, Sendable {
 public struct PhotosCatalogChangeBatch: Sendable {
     public let changedAssetIDs: [String]
     public let deletedAssetIDs: [String]
+    public let insertedAssetIDs: Set<String>
     /// Last visited asset ID; pass it as afterAssetID to request strictly later IDs.
     public let nextAssetID: String?
-    public init(changedAssetIDs: [String], deletedAssetIDs: [String], nextAssetID: String?) {
+    public init(changedAssetIDs: [String], deletedAssetIDs: [String], nextAssetID: String?, insertedAssetIDs: Set<String> = []) {
         self.changedAssetIDs = changedAssetIDs; self.deletedAssetIDs = deletedAssetIDs; self.nextAssetID = nextAssetID
+        self.insertedAssetIDs = insertedAssetIDs
     }
 }
 
@@ -261,9 +266,12 @@ public struct LoadedRepresentation: @unchecked Sendable {
 final class PhotosIndexChangeChannel: @unchecked Sendable {
     private let lock = NSLock()
     private let capacity: Int
+    private let onFallback: @Sendable (String) -> Void
     private var dirty = false
     private var continuations: [UUID: AsyncStream<PhotosIndexChange>.Continuation] = [:]
-    init(capacity: Int) { precondition(capacity > 0); self.capacity = capacity }
+    init(capacity: Int, onFallback: @escaping @Sendable (String) -> Void = { _ in }) {
+        precondition(capacity > 0); self.capacity = capacity; self.onFallback = onFallback
+    }
 
     func stream() -> AsyncStream<PhotosIndexChange> {
         AsyncStream(bufferingPolicy: .bufferingNewest(capacity)) { continuation in
@@ -279,18 +287,30 @@ final class PhotosIndexChangeChannel: @unchecked Sendable {
             }
         }
     }
-    func send(_ event: PhotosIndexChange) {
-        lock.lock(); defer { lock.unlock() }
+    func send(_ event: PhotosIndexChange, reason: String? = nil) {
+        lock.lock()
+        let wasDirty = dirty
+        var cause: String?
+        defer {
+            let report = !wasDirty && dirty ? cause : nil
+            lock.unlock()
+            // Log the initiating cause once, outside the delivery lock. Later
+            // promoted events are consequences of this same coverage gap.
+            if let report { onFallback(report) }
+        }
         if case .incremental(let delta) = event,
-           !delta.isValid { dirty = true }
-        if event == .fullReconcileRequired || event == .contextInvalidated { dirty = true }
-        guard !continuations.isEmpty else { dirty = true; return }
+           !delta.isValid { dirty = true; cause = "invalid-delta" }
+        if event == .fullReconcileRequired || event == .contextInvalidated {
+            dirty = true; cause = reason ?? (event == .contextInvalidated ? "context-invalidated" : "explicit-full")
+        }
+        guard !continuations.isEmpty else { dirty = true; cause = cause ?? "no-subscriber"; return }
         var overflowed = false
         for continuation in continuations.values {
             let outgoing = event == .contextInvalidated ? event : (dirty ? .fullReconcileRequired : event)
             if case .dropped = continuation.yield(outgoing) {
                 dirty = true
                 overflowed = true
+                cause = cause ?? "buffer-overflow"
             }
         }
         if overflowed {

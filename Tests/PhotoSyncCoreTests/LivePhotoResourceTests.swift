@@ -319,15 +319,6 @@ final class LivePhotoResourceTests: XCTestCase {
         try Data([1,2,3]).write(to: b); XCTAssertTrue(try LivePhotoResourceLease.filesEqual(a, b))
     }
 
-    func testUnsupportedProtectedFieldIsUnknown() {
-        var snapshot = knownLivePhotoSnapshot()
-        XCTAssertTrue(snapshot.retirementInformationIsKnown)
-        snapshot.caption = .unknown
-        XCTAssertFalse(snapshot.retirementInformationIsKnown)
-        snapshot.caption = .emptyOrNotApplicable; snapshot.title = .unknown
-        XCTAssertTrue(snapshot.retirementInformationIsKnown)
-    }
-
     private func resource() -> LivePhotoResourceRef { .photos(contextID: UUID(), assetID: "asset", resourceKey: "original", revision: "r1") }
 }
 

@@ -126,6 +126,9 @@ public final class SyncStore: @unchecked Sendable {
     /// A durable marker does not prove this process completed its publication barrier.
     /// Accessed only on the database queue; local revisions do not invalidate Photos publication.
     private var publishedIndexToken: IndexToken?
+    // Only this process's physical ordinary submissions may hold inventory while
+    // their success checkpoint is pending. Durable unknowns do not acquire a hold.
+    private var pendingOwnImports = [String: UUID]()
     /// Effective optional mapping allowance. Zero/truncation never changes query correctness.
     public private(set) var vectorQueryMmapBytes: Int64 = 0
 
@@ -154,6 +157,7 @@ public final class SyncStore: @unchecked Sendable {
             try execute("PRAGMA cache_size = -16384")
             try migrate()
             try ensureIndexes()
+            try execute("UPDATE live_photo_import_receipt SET valid=0 WHERE confirmed=0 AND valid=1")
         } catch {
             sqlite3_close(handle)
             throw error
@@ -489,30 +493,36 @@ public final class SyncStore: @unchecked Sendable {
     }
 
     public func markImported(fileID: UUID, attemptID: UUID, identifier: String, sourceFingerprint: PreparedSource?) async throws {
-        try await perform { try self.transaction {
-            guard let record = try self.storedFile("SELECT \(Self.fileColumns) FROM file_record JOIN source ON source.id = file_record.source_id WHERE file_record.id = ?", [.text(fileID.uuidString)]),
-                  record.state == .importing, record.attemptID == attemptID, record.successID == nil else {
-                throw SyncStoreError.invalidTransition("Success must resolve the active attempt.")
+        try await perform {
+            try self.transaction {
+                guard let record = try self.storedFile("SELECT \(Self.fileColumns) FROM file_record JOIN source ON source.id = file_record.source_id WHERE file_record.id = ?", [.text(fileID.uuidString)]),
+                      record.state == .importing, record.attemptID == attemptID, record.successID == nil else {
+                    throw SyncStoreError.invalidTransition("Success must resolve the active attempt.")
+                }
+                // An immutable attempt wins over a later caller/cache value. Never consult
+                // Photos/index readiness here: the successful callback is durable evidence.
+                let attempt = try self.one("SELECT 1 FROM file_fingerprint WHERE file_id = ? AND purpose = 'attempt' AND attempt_id = ?", [.text(fileID.uuidString), .text(attemptID.uuidString)])
+                if attempt != nil {
+                    try self.execute("INSERT INTO file_fingerprint (file_id, size, modified_ns, fingerprint_version, purpose, attempt_id, width, height, vector) SELECT file_id, size, modified_ns, fingerprint_version, 'success', '', width, height, vector FROM file_fingerprint WHERE file_id = ? AND purpose = 'attempt' AND attempt_id = ?", [.text(fileID.uuidString), .text(attemptID.uuidString)])
+                } else if try self.one("SELECT 1 FROM advanced_match_evidence WHERE file_id = ?", [.text(fileID.uuidString)]) == nil,
+                          let sourceFingerprint, record.file.metadata.kind == .image,
+                          sourceFingerprint.fileID == fileID, sourceFingerprint.file.sourceID == record.file.sourceID,
+                          sourceFingerprint.file.relativePath == record.file.relativePath, sourceFingerprint.file.stamp == record.file.stamp,
+                          sourceFingerprint.file.metadata == record.file.metadata {
+                    // Only legacy attempts accept this fallback. An advanced admission without
+                    // an attempt vector is conservative and must never acquire one at success.
+                    try self.writeFingerprint(sourceFingerprint, purpose: "success")
+                }
+                try self.requireChange("UPDATE file_record SET state = 'imported', success_id = ?, success_metadata_json = metadata_json, succeeded_at = ?, attempt_id = NULL, placeholder_id = NULL, retry_count = 0, next_retry_at = NULL, last_error = NULL WHERE id = ? AND state = 'importing' AND attempt_id = ?", [.text(identifier), .double(Date().timeIntervalSince1970), .text(fileID.uuidString), .text(attemptID.uuidString)])
+                // Success never revives a receipt invalidated by an earlier change.
+                try self.execute("UPDATE live_photo_import_receipt SET confirmed=1 WHERE attempt_id=? AND asset_id=?", [.text(attemptID.uuidString), .text(identifier)])
+                try self.adoptOwnImportReceiptSync(attemptID: attemptID.uuidString)
+                try self.execute("DELETE FROM file_fingerprint WHERE file_id = ? AND purpose = 'attempt'", [.text(fileID.uuidString)])
+                try self.execute("DELETE FROM dedup_dependency WHERE candidate_file_id = ?", [.text(fileID.uuidString)])
+                try self.bumpLocalRevision()
             }
-            // An immutable attempt wins over a later caller/cache value. Never consult
-            // Photos/index readiness here: the successful callback is durable evidence.
-            let attempt = try self.one("SELECT 1 FROM file_fingerprint WHERE file_id = ? AND purpose = 'attempt' AND attempt_id = ?", [.text(fileID.uuidString), .text(attemptID.uuidString)])
-            if attempt != nil {
-                try self.execute("INSERT INTO file_fingerprint (file_id, size, modified_ns, fingerprint_version, purpose, attempt_id, width, height, vector) SELECT file_id, size, modified_ns, fingerprint_version, 'success', '', width, height, vector FROM file_fingerprint WHERE file_id = ? AND purpose = 'attempt' AND attempt_id = ?", [.text(fileID.uuidString), .text(attemptID.uuidString)])
-            } else if try self.one("SELECT 1 FROM advanced_match_evidence WHERE file_id = ?", [.text(fileID.uuidString)]) == nil,
-                      let sourceFingerprint, record.file.metadata.kind == .image,
-                      sourceFingerprint.fileID == fileID, sourceFingerprint.file.sourceID == record.file.sourceID,
-                      sourceFingerprint.file.relativePath == record.file.relativePath, sourceFingerprint.file.stamp == record.file.stamp,
-                      sourceFingerprint.file.metadata == record.file.metadata {
-                // Only legacy attempts accept this fallback. An advanced admission without
-                // an attempt vector is conservative and must never acquire one at success.
-                try self.writeFingerprint(sourceFingerprint, purpose: "success")
-            }
-            try self.requireChange("UPDATE file_record SET state = 'imported', success_id = ?, success_metadata_json = metadata_json, succeeded_at = ?, attempt_id = NULL, placeholder_id = NULL, retry_count = 0, next_retry_at = NULL, last_error = NULL WHERE id = ? AND state = 'importing' AND attempt_id = ?", [.text(identifier), .double(Date().timeIntervalSince1970), .text(fileID.uuidString), .text(attemptID.uuidString)])
-            try self.execute("DELETE FROM file_fingerprint WHERE file_id = ? AND purpose = 'attempt'", [.text(fileID.uuidString)])
-            try self.execute("DELETE FROM dedup_dependency WHERE candidate_file_id = ?", [.text(fileID.uuidString)])
-            try self.bumpLocalRevision()
-        } }
+            self.pendingOwnImports.removeValue(forKey: attemptID.uuidString)
+        }
     }
 
     @discardableResult
@@ -1048,6 +1058,77 @@ public final class SyncStore: @unchecked Sendable {
 
     private func beginAttemptSync(fileID: UUID, attemptID: UUID) throws {
         try requireChange("UPDATE file_record SET state = 'importing', attempt_id = ?, placeholder_id = NULL, submitted_at = ?, definitely_not_committed = 0, last_error = NULL WHERE id = ? AND live_photo_operation_id IS NULL AND state = 'pending' AND success_id IS NULL AND (submitted_at IS NULL OR definitely_not_committed = 1)", [.text(attemptID.uuidString), .double(Date().timeIntervalSince1970), .text(fileID.uuidString)])
+        guard let file = try storedFile("SELECT \(Self.fileColumns) FROM file_record JOIN source ON source.id=file_record.source_id WHERE file_record.id=?", [.text(fileID.uuidString)]) else { return }
+        let ref = LivePhotoResourceRef.source(fileID: fileID, stamp: file.file.stamp)
+        guard let row = try one("SELECT payload FROM live_photo_observation WHERE resource_key=? AND revision=? AND current=1 AND inspection_version=1", [.text(ref.key), .text(ref.revision)]) else { return }
+        let observation = try decoder.decode(LivePhotoObservation.self, from: blob(row[0]))
+        guard observation.resource == ref, observation.inspectionVersion == 1 else { return }
+        if case .unresolved = observation.inspection { return }
+        if let identity = observation.identity, (identity.role == .photo) != (file.file.metadata.kind == .image) { return }
+        try execute("INSERT INTO live_photo_import_receipt(attempt_id,file_id,source_revision,media_kind,content_identifier,role,payload) VALUES(?,?,?,?,?,?,?)",
+            [.text(attemptID.uuidString), .text(fileID.uuidString), .text(ref.revision), .text(file.file.metadata.kind.rawValue), observation.identity.map { .text($0.contentIdentifier) } ?? .null,
+             observation.identity.map { .text($0.role.rawValue) } ?? .null, .blob(try encoder.encode(observation))])
+    }
+
+    /// Called only after the ordinary placeholder checkpoint, with the context
+    /// captured at physical submission. The source inspection was frozen at admission.
+    func bindOwnImportPlaceholder(_ identifier: String, context: LibraryContext, submissionID: UUID? = nil) throws {
+        try queue.sync { try transaction {
+            let attempts = try rows("SELECT attempt_id FROM file_record WHERE placeholder_id=? AND state='importing' AND success_id IS NULL", [.text(identifier)])
+            guard attempts.count == 1 else { return }
+            let attempt = try text(attempts[0][0])
+            // A change may have arrived between checkpoint and this binding.
+            let generation = try one("SELECT review_generation,status FROM live_photo_inventory_item WHERE context_id=? AND asset_id=?", [.text(context.id.uuidString), .text(identifier)])
+            let valid = try generation == nil || (int64(generation![0]) == 0 && text(generation![1]) != "deleted")
+            let collision = try one("SELECT 1 FROM live_photo_import_receipt WHERE context_id=? AND asset_id=? AND attempt_id!=? LIMIT 1", [.text(context.id.uuidString), .text(identifier), .text(attempt)]) != nil
+            try execute("UPDATE live_photo_import_receipt SET context_id=?,context_epoch=?,asset_id=?,valid=MIN(valid,?) WHERE attempt_id=? AND asset_id IS NULL",
+                [.text(context.id.uuidString), .int64(context.epoch), .text(identifier), .int64(valid && !collision ? 1 : 0), .text(attempt)])
+            if collision { try invalidateOwnImportReceiptsSync(context: context, assetID: identifier) }
+            if let submissionID { pendingOwnImports[attempt] = submissionID }
+        } }
+    }
+
+    func abandonOwnImportSubmission(_ submissionID: UUID) throws {
+        try queue.sync { try transaction {
+            let attempts = pendingOwnImports.filter { $0.value == submissionID }.map(\.key)
+            defer { for attempt in attempts { pendingOwnImports.removeValue(forKey: attempt) } }
+            for attempt in attempts {
+                try execute("UPDATE live_photo_import_receipt SET valid=0 WHERE attempt_id=? AND confirmed=0", [.text(attempt)])
+            }
+        } }
+    }
+
+    private func adoptOwnImportReceiptSync(attemptID: String) throws {
+        guard let receipt = try one("SELECT context_id,context_epoch,asset_id,media_kind,bound_revision FROM live_photo_import_receipt WHERE attempt_id=? AND confirmed=1 AND valid=1", [.text(attemptID)]),
+              let contextID = optionalText(receipt[0]), let assetID = optionalText(receipt[2]),
+              let item = try one("SELECT descriptor,status FROM live_photo_inventory_item WHERE context_id=? AND asset_id=?", [.text(contextID), .text(assetID)]),
+              case .blob(let bytes) = item[0] else { return }
+        let asset = try decoder.decode(LivePhotoAssetDescriptor.self, from: bytes)
+        guard asset.context.id.uuidString == contextID, try asset.context.epoch == int64(receipt[1]),
+              !asset.isLivePhoto, asset.resources.count == 1, asset.resourceKinds == [asset.mediaKind],
+              try asset.mediaKind.rawValue == text(receipt[3]),
+              optionalText(receipt[4]) == nil || optionalText(receipt[4]) == asset.revision else {
+            try execute("UPDATE live_photo_import_receipt SET valid=0 WHERE attempt_id=?", [.text(attemptID)]); return
+        }
+        guard try text(item[1]) == "queued" else { return }
+        try execute("UPDATE live_photo_import_receipt SET bound_revision=? WHERE attempt_id=?", [.text(asset.revision), .text(attemptID)])
+        try execute("UPDATE live_photo_inventory_item SET status='sourceKnown',processed_once=1,next_retry_at=NULL WHERE context_id=? AND asset_id=?", [.text(contextID), .text(assetID)])
+    }
+
+    private func invalidateOwnImportReceiptsSync(context: LibraryContext, assetID: String? = nil) throws {
+        if let assetID {
+            try execute("UPDATE live_photo_import_receipt SET valid=0 WHERE context_id=? AND asset_id=?", [.text(context.id.uuidString), .text(assetID)])
+        } else {
+            // Includes admitted but not yet bound attempts: an unknown event must
+            // not be forgotten when their placeholder arrives later.
+            try execute("UPDATE live_photo_import_receipt SET valid=0 WHERE context_id=? OR context_id IS NULL", [.text(context.id.uuidString)])
+        }
+    }
+    func invalidateOwnImportReceipts(context: LibraryContext) throws {
+        try queue.sync { try transaction {
+            try invalidateOwnImportReceiptsSync(context: context)
+            try execute("UPDATE live_photo_inventory_item SET status='staleNeedsDescriptor',review_generation=review_generation+1 WHERE context_id=? AND status='sourceKnown'", [.text(context.id.uuidString)])
+        } }
     }
 
     public func candidates(filename: String, excludingID: UUID?, olderPendingOnly: Bool = false) async throws -> [MatchCandidate] {
@@ -1132,25 +1213,31 @@ public final class SyncStore: @unchecked Sendable {
     }
 
     public func recordRetry(fileID: UUID, attemptID: UUID?, nextRetry: Date, error: String, definitelyNotCommitted: Bool) async throws {
-        try await perform { try self.transaction {
-            let sql: String
-            var bindings: [Binding] = [.double(nextRetry.timeIntervalSince1970), .text(error), .int64(definitelyNotCommitted ? 1 : 0), .text(fileID.uuidString)]
-            if let attemptID {
-                if definitelyNotCommitted {
-                    sql = "UPDATE file_record SET state = 'pending', attempt_id = NULL, placeholder_id = NULL, retry_count = retry_count + 1, next_retry_at = ?, last_error = ?, definitely_not_committed = ? WHERE id = ? AND state = 'importing' AND attempt_id = ?"
+        try await perform {
+            try self.transaction {
+                let sql: String
+                var bindings: [Binding] = [.double(nextRetry.timeIntervalSince1970), .text(error), .int64(definitelyNotCommitted ? 1 : 0), .text(fileID.uuidString)]
+                if let attemptID {
+                    if definitelyNotCommitted {
+                        sql = "UPDATE file_record SET state = 'pending', attempt_id = NULL, placeholder_id = NULL, retry_count = retry_count + 1, next_retry_at = ?, last_error = ?, definitely_not_committed = ? WHERE id = ? AND state = 'importing' AND attempt_id = ?"
+                    } else {
+                        sql = "UPDATE file_record SET retry_count = retry_count + 1, next_retry_at = ?, last_error = ?, definitely_not_committed = ? WHERE id = ? AND state = 'importing' AND attempt_id = ?"
+                    }
+                    bindings.append(.text(attemptID.uuidString))
                 } else {
-                    sql = "UPDATE file_record SET retry_count = retry_count + 1, next_retry_at = ?, last_error = ?, definitely_not_committed = ? WHERE id = ? AND state = 'importing' AND attempt_id = ?"
+                    sql = "UPDATE file_record SET retry_count = retry_count + 1, next_retry_at = ?, last_error = ?, definitely_not_committed = ? WHERE id = ? AND state = 'pending'"
                 }
-                bindings.append(.text(attemptID.uuidString))
-            } else {
-                sql = "UPDATE file_record SET retry_count = retry_count + 1, next_retry_at = ?, last_error = ?, definitely_not_committed = ? WHERE id = ? AND state = 'pending'"
+                try self.requireChange(sql, bindings)
+                if let attemptID {
+                    try self.execute("UPDATE live_photo_import_receipt SET valid=0 WHERE attempt_id=? AND confirmed=0", [.text(attemptID.uuidString)])
+                }
+                if definitelyNotCommitted, let attemptID {
+                    try self.execute("DELETE FROM file_fingerprint WHERE file_id = ? AND purpose = 'attempt' AND attempt_id = ?", [.text(fileID.uuidString), .text(attemptID.uuidString)])
+                }
+                try self.bumpLocalRevision()
             }
-            try self.requireChange(sql, bindings)
-            if definitelyNotCommitted, let attemptID {
-                try self.execute("DELETE FROM file_fingerprint WHERE file_id = ? AND purpose = 'attempt' AND attempt_id = ?", [.text(fileID.uuidString), .text(attemptID.uuidString)])
-            }
-            try self.bumpLocalRevision()
-        } }
+            if let attemptID { self.pendingOwnImports.removeValue(forKey: attemptID.uuidString) }
+        }
     }
 
     public func beginScan(sourceID: UUID, now: Date) async throws -> UUID {
@@ -1250,7 +1337,7 @@ public final class SyncStore: @unchecked Sendable {
     /// transaction is bounded; a process-local generation is always paired with runID.
     func recordPhotosChanges(context: LibraryContext, runID: UUID, generation: Int,
                              changed: [String], deleted: [String], content: Set<String>, batchSize: Int,
-                             livePhotoUnchanged: Set<String> = []) throws {
+                             livePhotoUnchanged: Set<String> = [], inserted: Set<String> = []) throws {
         for (ids, removed) in [(changed, false), (deleted, true)] {
             for start in stride(from: 0, to: ids.count, by: max(1, batchSize)) {
                 let batch = ids[start..<min(ids.count, start + max(1, batchSize))]
@@ -1260,16 +1347,17 @@ public final class SyncStore: @unchecked Sendable {
                         // resources. Only explicit per-asset proof preserves LP reads;
                         // unknown/history changes retain the conservative default.
                         let invalidated = batch.filter { !livePhotoUnchanged.contains($0) || content.contains($0) }
-                        try self.applyLivePhotoChangesSync(context: context, changed: removed ? [] : invalidated, deleted: removed ? Array(batch) : [])
+                        try self.applyLivePhotoChangesSync(context: context, changed: removed ? [] : invalidated, deleted: removed ? Array(batch) : [], inserted: inserted.subtracting(content))
                         for id in batch {
                             try self.execute("""
-                                INSERT INTO photos_content_change(context_id, context_epoch, run_id, asset_id, generation, removed, content_changed)
-                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                                INSERT INTO photos_content_change(context_id, context_epoch, run_id, asset_id, generation, removed, content_changed, pure_inserted)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                                 ON CONFLICT(context_id, context_epoch, run_id, asset_id) DO UPDATE SET
                                 generation = excluded.generation, removed = excluded.removed,
-                                content_changed = MAX(photos_content_change.content_changed, excluded.content_changed, photos_content_change.removed)
+                                content_changed = MAX(photos_content_change.content_changed, excluded.content_changed, photos_content_change.removed),
+                                pure_inserted = MIN(photos_content_change.pure_inserted, excluded.pure_inserted)
                                 """, [.text(context.id.uuidString), .int64(context.epoch), .text(runID.uuidString), .text(id),
-                                      .int64(Int64(generation)), .int64(removed ? 1 : 0), .int64(content.contains(id) || removed ? 1 : 0)])
+                                      .int64(Int64(generation)), .int64(removed ? 1 : 0), .int64(content.contains(id) || removed ? 1 : 0), .int64(inserted.contains(id) && !removed && !content.contains(id) ? 1 : 0)])
                         }
                     }
                 }
@@ -1300,18 +1388,22 @@ public final class SyncStore: @unchecked Sendable {
                               afterAssetID: String?, limit: Int) throws -> PhotosCatalogChangeBatch {
         try queue.sync {
             let rows = try self.rows("""
-                SELECT asset_id, removed FROM photos_content_change
+                SELECT asset_id, removed, pure_inserted FROM photos_content_change
                 WHERE context_id = ? AND context_epoch = ? AND run_id = ? AND generation > ? AND generation <= ?
                 AND asset_id > ? ORDER BY asset_id LIMIT ?
                 """, [.text(context.id.uuidString), .int64(context.epoch), .text(runID.uuidString), .int64(Int64(afterGeneration)),
                       .int64(Int64(throughGeneration)), .text(afterAssetID ?? ""), .int64(Int64(limit))])
             var changed: [String] = [], deleted: [String] = []
+            var inserted = Set<String>()
             for row in rows {
                 if try self.int64(row[1]) != 0 { deleted.append(try self.text(row[0])) }
-                else { changed.append(try self.text(row[0])) }
+                else {
+                    let id = try self.text(row[0]); changed.append(id)
+                    if try self.int64(row[2]) == 1 { inserted.insert(id) }
+                }
             }
             return PhotosCatalogChangeBatch(changedAssetIDs: changed, deletedAssetIDs: deleted,
-                nextAssetID: rows.count == limit ? try rows.last.map { try self.text($0[0]) } : nil)
+                nextAssetID: rows.count == limit ? try rows.last.map { try self.text($0[0]) } : nil, insertedAssetIDs: inserted)
         }
     }
 
@@ -2072,12 +2164,12 @@ public final class SyncStore: @unchecked Sendable {
     }
     func applyLivePhotoDelta(_ delta: PhotosIndexDelta) async throws {
         try await perform { try self.transaction {
-            try self.applyLivePhotoChangesSync(context: delta.context, changed: delta.changedAssetIDs, deleted: delta.deletedAssetIDs)
+            try self.applyLivePhotoChangesSync(context: delta.context, changed: delta.changedAssetIDs, deleted: delta.deletedAssetIDs, inserted: delta.insertedAssetIDs)
         } }
     }
     /// Producer entry: classified deletion facts are committed before observer/history delivery can be acknowledged.
-    func recordLivePhotoChanges(context: LibraryContext, changed: [String], deleted: [String], deferCompleted: Bool = false) throws {
-        try queue.sync { try transaction { try applyLivePhotoChangesSync(context: context, changed: changed, deleted: deleted, deferCompleted: deferCompleted) } }
+    func recordLivePhotoChanges(context: LibraryContext, changed: [String], deleted: [String], deferCompleted: Bool = false, inserted: Set<String> = []) throws {
+        try queue.sync { try transaction { try applyLivePhotoChangesSync(context: context, changed: changed, deleted: deleted, deferCompleted: deferCompleted, inserted: inserted) } }
     }
 
     func livePhotoHistoryCursor(context: LibraryContext) throws -> (version: Int64, token: Data?, needsCatalog: Bool) {
@@ -2100,6 +2192,7 @@ public final class SyncStore: @unchecked Sendable {
     func rebaseLivePhotoHistory(context: LibraryContext, expectedVersion: Int64, baseline: Data?) throws {
         try queue.sync { try transaction {
             guard try livePhotoHistoryCursorSync(context: context).version == expectedVersion else { throw PhotoKitGatewayError.libraryChanged }
+            try invalidateOwnImportReceiptsSync(context: context)
             try execute("UPDATE live_photo_observation SET current=0 WHERE context_id=?", [.text(context.id.uuidString)])
             try execute("UPDATE live_photo_inventory_item SET status=CASE WHEN processed_once=1 THEN 'staleNeedsDescriptor' ELSE 'needsDescriptor' END,review_generation=review_generation+1,retry_count=0,next_retry_at=NULL WHERE context_id=? AND status!='deleted'", [.text(context.id.uuidString)])
             try execute("""
@@ -2116,10 +2209,10 @@ public final class SyncStore: @unchecked Sendable {
     }
     /// The entire record and its actual PhotoKit endpoint are one durable receipt.
     /// No later sampled current token may be substituted for this endpoint.
-    func consumeLivePhotoHistoryRecord(context: LibraryContext, expectedVersion: Int64, token: Data, changed: [String], deleted: [String]) throws -> Int64 {
+    func consumeLivePhotoHistoryRecord(context: LibraryContext, expectedVersion: Int64, token: Data, changed: [String], deleted: [String], inserted: Set<String> = []) throws -> Int64 {
         try queue.sync { try transaction {
             guard try livePhotoHistoryCursorSync(context: context).version == expectedVersion else { throw PhotoKitGatewayError.libraryChanged }
-            try applyLivePhotoChangesSync(context: context, changed: changed, deleted: deleted, deferCompleted: true)
+            try applyLivePhotoChangesSync(context: context, changed: changed, deleted: deleted, deferCompleted: true, inserted: inserted)
             let version = expectedVersion + 1
             try execute("""
                 INSERT INTO live_photo_history_cursor(context_id,context_epoch,receipt_version,token) VALUES(?,?,?,?)
@@ -2128,26 +2221,42 @@ public final class SyncStore: @unchecked Sendable {
             return version
         } }
     }
-    private func applyLivePhotoChangesSync(context: LibraryContext, changed: [String], deleted: [String], deferCompleted: Bool = false) throws {
+    private func applyLivePhotoChangesSync(context: LibraryContext, changed: [String], deleted: [String], deferCompleted: Bool = false, inserted: Set<String> = []) throws {
         for assetID in changed {
+            if inserted.contains(assetID), !deleted.contains(assetID) {
+                // A pure creation notification establishes metadata work but does
+                // not revoke a matching source receipt, or an already verified output.
+                try execute("INSERT OR IGNORE INTO live_photo_inventory_item(context_id,asset_id,revision,status,is_live_photo,descriptor) VALUES(?,?,'','needsDescriptor',-1,NULL)", [.text(context.id.uuidString), .text(assetID)])
+                continue
+            }
+            try invalidateOwnImportReceiptsSync(context: context, assetID: assetID)
             try execute("UPDATE live_photo_observation SET current=0 WHERE context_id=? AND asset_id=?", [.text(context.id.uuidString), .text(assetID)])
             try execute("""
-                INSERT INTO live_photo_inventory_item(context_id,asset_id,revision,status,is_live_photo,descriptor)
-                VALUES(?,?,'','needsDescriptor',-1,NULL) ON CONFLICT(context_id,asset_id) DO UPDATE SET
+                INSERT INTO live_photo_inventory_item(context_id,asset_id,revision,status,is_live_photo,descriptor,review_generation)
+                VALUES(?,?,'','needsDescriptor',-1,NULL,1) ON CONFLICT(context_id,asset_id) DO UPDATE SET
                 status=CASE WHEN ?=1 AND processed_once=1 THEN 'staleNeedsDescriptor' ELSE 'needsDescriptor' END,
                 review_generation=review_generation+1,retry_count=0,next_retry_at=NULL
                 WHERE live_photo_inventory_item.status!='deleted'
                 """, [.text(context.id.uuidString), .text(assetID), .int64(deferCompleted ? 1 : 0)])
         }
         for assetID in deleted {
+            try invalidateOwnImportReceiptsSync(context: context, assetID: assetID)
             try execute("UPDATE live_photo_observation SET current=0 WHERE context_id=? AND asset_id=?", [.text(context.id.uuidString), .text(assetID)])
-            try execute("UPDATE live_photo_inventory_item SET status='deleted' WHERE context_id=? AND asset_id=?", [.text(context.id.uuidString), .text(assetID)])
+            try execute("""
+                INSERT INTO live_photo_inventory_item(context_id,asset_id,revision,status,is_live_photo,descriptor,review_generation)
+                VALUES(?,?,'','deleted',-1,NULL,1) ON CONFLICT(context_id,asset_id) DO UPDATE SET status='deleted',review_generation=review_generation+1
+                """, [.text(context.id.uuidString), .text(assetID)])
             try execute("UPDATE live_photo_group SET deleted=1 WHERE context_id=? AND target_id=?", [.text(context.id.uuidString), .text(assetID)])
             let active = try rows("SELECT o.payload FROM live_photo_operation o JOIN live_photo_operation_asset a ON a.operation_id=o.id JOIN live_photo_group g ON g.id=o.group_id WHERE a.asset_id=? AND g.context_id=? AND o.stage!='complete'", [.text(assetID), .text(context.id.uuidString)])
             for row in active {
                 let op = try decoder.decode(LivePhotoOperation.self, from: blob(row[0]))
                 let ownRetirement = op.oldAssetIDs.contains(assetID) && [.submitted, .unknown, .confirmed].contains(op.retirementEvidence)
-                if !ownRetirement { try execute("UPDATE live_photo_group SET deleted=1 WHERE id=?", [.text(op.groupID.uuidString)]) }
+                // A sibling can own the same exact deletion. Notifications may
+                // precede its callback; ownership is not confirmation of success.
+                let siblingRetirement = try !ownRetirement && livePhotoRetirementOwners(groupID: op.groupID).contains {
+                    [.submitted, .unknown, .confirmed].contains($0.retirementEvidence) && retirementCovers(assetID: assetID, in: op, by: $0)
+                }
+                if !ownRetirement && !siblingRetirement { try execute("UPDATE live_photo_group SET deleted=1 WHERE id=?", [.text(op.groupID.uuidString)]) }
             }
         }
     }
@@ -2205,8 +2314,51 @@ public final class SyncStore: @unchecked Sendable {
 
     func livePhotoIdentifiedIDs(context: LibraryContext, after: String?, limit: Int) async throws -> [String] {
         try await perform {
-            try self.rows("SELECT DISTINCT content_identifier FROM live_photo_observation WHERE current = 1 AND content_identifier IS NOT NULL AND (context_id IS NULL OR context_id = ?) AND content_identifier > ? ORDER BY content_identifier LIMIT ?", [.text(context.id.uuidString), .text(after ?? ""), .int64(Int64(max(1, limit)))]).map { try self.text($0[0]) }
+            try self.rows("""
+                SELECT content_identifier FROM (
+                    SELECT content_identifier FROM live_photo_observation WHERE current=1 AND (context_id IS NULL OR context_id=?)
+                    UNION SELECT r.content_identifier FROM live_photo_import_receipt r JOIN live_photo_inventory_item i
+                      ON i.context_id=r.context_id AND i.asset_id=r.asset_id
+                      WHERE r.context_id=? AND r.confirmed=1 AND i.status!='deleted'
+                ) WHERE content_identifier > ? ORDER BY content_identifier LIMIT ?
+                """, [.text(context.id.uuidString), .text(context.id.uuidString), .text(after ?? ""), .int64(Int64(max(1, limit)))]).map { try self.text($0[0]) }
         }
+    }
+
+    /// Source-known identity is only a discovery hint. A real complementary
+    /// member wakes the bound Photos item, even if its source was later disabled.
+    func requestOwnImportReview(contentIdentifier: String, context: LibraryContext,
+        observations: [LivePhotoObservation], newResources: Set<LivePhotoResourceRef>, targetID: String?) async throws -> Bool {
+        try await perform { try self.transaction {
+            let hints = try self.rows("""
+                SELECT r.asset_id,r.file_id,r.role,r.handled_target_id,i.status FROM live_photo_import_receipt r
+                JOIN live_photo_inventory_item i ON i.context_id=r.context_id AND i.asset_id=r.asset_id
+                WHERE r.context_id=? AND r.content_identifier=? AND r.confirmed=1 AND i.status!='deleted'
+                """, [.text(context.id.uuidString), .text(contentIdentifier)])
+            var waiting = false
+            for hint in hints {
+                let assetID = try self.text(hint[0]), fileID = try self.text(hint[1]), role = try self.text(hint[2])
+                guard assetID != targetID else { continue }
+                let unhandled = self.optionalText(hint[3]) == nil
+                let complementaryObservation = observations.contains {
+                    $0.identity?.role.rawValue != role && $0.resource.assetID != assetID &&
+                    $0.resource.sourceFileID?.uuidString != fileID && (unhandled || newResources.contains($0.resource))
+                }
+                let complementaryHint = try hints.contains { other in
+                    try self.text(other[0]) != assetID && self.text(other[2]) != role && (unhandled || self.optionalText(other[3]) == nil)
+                }
+                guard complementaryObservation || complementaryHint else { continue }
+                // Once demanded, no later metadata/success callback may re-adopt
+                // the source shortcut over this actual resource-read obligation.
+                try self.invalidateOwnImportReceiptsSync(context: context, assetID: assetID)
+                try self.execute("""
+                    UPDATE live_photo_inventory_item SET status=CASE WHEN status='staleNeedsDescriptor' THEN 'needsDescriptor' ELSE 'queued' END
+                    WHERE context_id=? AND asset_id=? AND status IN ('sourceKnown','stale','staleNeedsDescriptor')
+                    """, [.text(context.id.uuidString), .text(assetID)])
+                if try self.one("SELECT 1 FROM live_photo_inventory_item WHERE context_id=? AND asset_id=? AND (status IN ('queued','needsDescriptor') OR (status='unresolved' AND next_retry_at IS NOT NULL))", [.text(context.id.uuidString), .text(assetID)]) != nil { waiting = true }
+            }
+            return waiting
+        } }
     }
 
     /// Historical identities only discover candidates. Promote their stale items
@@ -2242,7 +2394,7 @@ public final class SyncStore: @unchecked Sendable {
         } }
     }
 
-    func reserveLivePhotoOperation(_ incoming: LivePhotoOperation) async throws -> Bool {
+    func reserveLivePhotoOperation(_ incoming: LivePhotoOperation, unhandledResources: Set<LivePhotoResourceRef> = []) async throws -> Bool {
         try await perform { try self.transaction {
             var operation = incoming
             let existing = try self.one("SELECT id,deleted,completed,target_id FROM live_photo_group WHERE context_id = ? AND content_identifier = ?", [.text(operation.context.id.uuidString), .text(operation.contentIdentifier)])
@@ -2252,6 +2404,17 @@ public final class SyncStore: @unchecked Sendable {
                 operation.groupID = UUID(uuidString: try self.text(existing[0]))!
                 if operation.requiredTargetID == nil, try self.one("SELECT 1 FROM live_photo_operation WHERE group_id = ? AND stage NOT IN ('complete','blocked')", [.text(operation.groupID.uuidString)]) != nil { return false }
                 if try self.one("SELECT 1 FROM live_photo_operation WHERE group_id = ? AND holds_unknown = 1", [.text(operation.groupID.uuidString)]) != nil { return false }
+                if let target = operation.requiredTargetID, operation.sourceFileIDs.isEmpty,
+                   !unhandledResources.isEmpty, unhandledResources.allSatisfy({ $0.assetID != nil }) {
+                    let pending = try self.rows("SELECT payload FROM live_photo_operation WHERE group_id=? AND stage NOT IN ('complete','blocked')", [.text(operation.groupID.uuidString)])
+                    for row in pending {
+                        let owner = try self.decoder.decode(LivePhotoOperation.self, from: self.blob(row[0]))
+                        guard owner.context == operation.context, (owner.requiredTargetID ?? owner.targetID) == target else { continue }
+                        // Planning ownership only; these candidate refs do not
+                        // become current resource or successful mutation proof.
+                        if unhandledResources.isSubset(of: Set(owner.discoveryResources ?? [owner.photo, owner.motion])) { return false }
+                    }
+                }
             }
             guard Set(operation.sourceFileIDs).count == operation.sourceFileIDs.count else { return false }
             operation.sourceStamps = [:]
@@ -2401,6 +2564,10 @@ public final class SyncStore: @unchecked Sendable {
                     guard let row = try one("SELECT f.size,f.modified_ns,s.enabled,s.removed FROM file_record f JOIN source s ON s.id=f.source_id WHERE f.id=? AND f.live_photo_operation_id=?", [.text(id.uuidString), .text(op.id.uuidString)]),
                           try int64(row[0]) == stamp.size, try int64(row[1]) == stamp.modifiedNanoseconds, try int64(row[2]) == 1, try int64(row[3]) == 0 else { return false }
                 } else if case .photos(_, let asset, _, let revision) = ref {
+                    if stage == .retiring, !op.oldAssetIDs.contains(asset),
+                       try self.livePhotoRetirementOwners(groupID: op.groupID).contains(where: {
+                           $0.retirementEvidence == .confirmed && self.retirementCovers(assetID: asset, in: op, by: $0)
+                       }) { continue }
                     guard let row = try one("SELECT revision,status FROM live_photo_inventory_item WHERE context_id=? AND asset_id=?", [.text(op.context.id.uuidString), .text(asset)]),
                           try text(row[0]) == revision, try text(row[1]) == "checked" else { return false }
                 }
@@ -2408,9 +2575,33 @@ public final class SyncStore: @unchecked Sendable {
             return true
         }
     }
-    func recordLivePhotoVerification(operationID: UUID, verification: LivePhotoVerification) async throws {
+    func recordLivePhotoVerification(operationID: UUID, verification: LivePhotoVerification,
+                                     inventoryEvidence: LivePhotoVerificationEvidence? = nil,
+                                     expectedInventoryGeneration: Int64? = nil) async throws {
         try await perform { try self.transaction {
             guard var op = try self.livePhotoOperationSync(operationID), [.created, .verifying].contains(op.stage), op.targetID == verification.assetID else { throw SyncStoreError.invalidTransition("Live Photo verification has no target") }
+            if let expectedInventoryGeneration {
+                guard let row = try self.one("SELECT revision,review_generation FROM live_photo_inventory_item WHERE context_id=? AND asset_id=? AND status!='deleted'",
+                    [.text(op.context.id.uuidString), .text(verification.assetID)]),
+                      try self.text(row[0]) == verification.revision,
+                      try self.int64(row[1]) == expectedInventoryGeneration else { throw LivePhotoReadDeferred.resourceChanged }
+            }
+            if let evidence = inventoryEvidence {
+                guard verification.passed, evidence.verification.passed,
+                      let descriptor = evidence.descriptor, descriptor.context == op.context,
+                      descriptor.assetID == verification.assetID, descriptor.revision == verification.revision,
+                      let expectedInventoryGeneration, evidence.observations.count == 2,
+                      evidence.validities.count == evidence.observations.count,
+                      Set(evidence.observations.compactMap { $0.identity?.role.rawValue }) == Set(["photo", "motion"]),
+                      evidence.observations.allSatisfy({ $0.identity?.contentIdentifier == op.contentIdentifier }),
+                      Set(evidence.observations.map(\.resource)) == Set(zip(descriptor.resources, descriptor.resourceKinds).compactMap { $0.1 == nil ? nil : $0.0 }) else {
+                    throw SyncStoreError.invalidTransition("Incomplete Live Photo verification evidence")
+                }
+                try self.recordLivePhotoInventoryResultSync(context: op.context, assetID: descriptor.assetID,
+                    revision: descriptor.revision, observations: evidence.observations, retryPolicy: .requiresAttention,
+                    expectedGeneration: expectedInventoryGeneration, allowChecked: true,
+                    observationsAreCurrent: { try evidence.validities.forEach { try $0.requireCurrent() }; return true })
+            }
             op.verification = verification; op.stage = verification.passed ? .readyToRetire : .verifying
             op.error = verification.passed ? nil : "完整资源尚待核实"; op.nextRetryAt = verification.passed ? nil : Date().addingTimeInterval(60)
             try self.writeLivePhotoOperation(op)
@@ -2426,6 +2617,7 @@ public final class SyncStore: @unchecked Sendable {
             for row in rows {
                 let verified = try self.decoder.decode(LivePhotoOperation.self, from: self.blob(row[0]))
                 try self.settleSupersededLivePhotoAttempts(verified: verified)
+                try self.settleCoveredLivePhotoRetirements(confirmed: verified)
             }
         } }
     }
@@ -2459,6 +2651,45 @@ public final class SyncStore: @unchecked Sendable {
             try execute("UPDATE file_record SET live_photo_operation_id=NULL WHERE live_photo_operation_id=?", [.text(old.id.uuidString)])
         }
     }
+    private func livePhotoRetirementOwners(groupID: UUID) throws -> [LivePhotoOperation] {
+        try rows("SELECT payload FROM live_photo_operation WHERE group_id=? AND stage IN ('retiring','complete')", [.text(groupID.uuidString)]).map {
+            try decoder.decode(LivePhotoOperation.self, from: blob($0[0]))
+        }
+    }
+    private func retirementCovers(assetID: String, in old: LivePhotoOperation, by owner: LivePhotoOperation) -> Bool {
+        guard owner.context == old.context, owner.groupID == old.groupID,
+              let target = owner.targetID, old.targetID == target,
+              owner.verification?.passed == true, old.verification?.passed == true,
+              owner.verification?.assetID == target, old.verification?.assetID == target,
+              owner.verification?.revision == old.verification?.revision,
+              owner.oldAssetIDs.contains(assetID), let revision = old.oldSnapshots[assetID]?.revision,
+              owner.oldSnapshots[assetID]?.revision == revision else { return false }
+        func evidence(_ op: LivePhotoOperation) -> Set<LivePhotoResourceRef> {
+            Set(([op.photo, op.motion] + (op.equivalentResources ?? [])).filter { $0.assetID == assetID })
+        }
+        let required = evidence(old)
+        return !required.isEmpty && required == evidence(owner)
+    }
+    private func settleCoveredLivePhotoRetirements(confirmed owner: LivePhotoOperation) throws {
+        guard owner.retirementEvidence == .confirmed,
+              let group = try one("SELECT deleted FROM live_photo_group WHERE id=?", [.text(owner.groupID.uuidString)]), try int64(group[0]) == 0 else { return }
+        let pending = try rows("SELECT payload FROM live_photo_operation WHERE group_id=? AND stage='readyToRetire' AND holds_unknown=0", [.text(owner.groupID.uuidString)])
+        for row in pending {
+            var old = try decoder.decode(LivePhotoOperation.self, from: blob(row[0]))
+            guard old.id != owner.id, !old.holdsUnknownMutation else { continue }
+            let covered = old.oldAssetIDs.filter { retirementCovers(assetID: $0, in: old, by: owner) }
+            guard !covered.isEmpty else { continue }
+            old.oldAssetIDs.removeAll { covered.contains($0) }
+            old.error = nil; old.deferralReason = nil; old.nextRetryAt = nil
+            if old.oldAssetIDs.isEmpty { old.stage = .complete; old.supersededByOperationID = owner.id }
+            // Keep its own submission evidence and frozen refs. A partial
+            // overlap still needs normal checks for every remaining component.
+            try writeLivePhotoOperation(old)
+            if old.stage == .complete {
+                try execute("UPDATE file_record SET live_photo_operation_id=NULL WHERE live_photo_operation_id=?", [.text(old.id.uuidString)])
+            }
+        }
+    }
     func beginLivePhotoRetirement(operationID: UUID, assetIDs: [String]) async throws -> Bool {
         try await perform { try self.transaction {
             guard var op = try self.livePhotoOperationSync(operationID), op.stage == .readyToRetire,
@@ -2474,6 +2705,7 @@ public final class SyncStore: @unchecked Sendable {
             try self.writeLivePhotoOperation(op)
             try self.execute("UPDATE live_photo_group SET completed=1 WHERE id=?", [.text(op.groupID.uuidString)])
             try self.execute("UPDATE file_record SET live_photo_operation_id=NULL WHERE live_photo_operation_id=?", [.text(op.id.uuidString)])
+            try self.settleCoveredLivePhotoRetirements(confirmed: op)
         } }
     }
     func completeLivePhotoWithoutRetirement(operationID: UUID) async throws {
@@ -2509,12 +2741,20 @@ public final class SyncStore: @unchecked Sendable {
             if self.optionalText(row[0]) == context.id.uuidString && self.optionalText(row[1]) != nil { return false }
             if let fileID = ref.sourceFileID,
                let file = try self.one("SELECT live_photo_operation_id FROM file_record WHERE id=?", [.text(fileID.uuidString)]), self.optionalText(file[0]) != nil { return false }
+            if let fileID = ref.sourceFileID,
+               try self.one("SELECT 1 FROM live_photo_import_receipt WHERE file_id=? AND source_revision=? AND context_id=? AND confirmed=1 LIMIT 1", [.text(fileID.uuidString), .text(ref.revision), .text(context.id.uuidString)]) != nil { return false }
             return true
         }
     }
     private func markLivePhotoMembersHandled(_ op: LivePhotoOperation, target: String) throws {
         for ref in [op.photo, op.motion] + (op.equivalentResources ?? []) {
             try execute("UPDATE live_photo_observation SET handled_context_id=?,handled_target_id=? WHERE resource_key=? AND revision=? AND current=1", [.text(op.context.id.uuidString), .text(target), .text(ref.key), .text(ref.revision)])
+            if let assetID = ref.assetID {
+                try execute("UPDATE live_photo_import_receipt SET handled_target_id=? WHERE context_id=? AND asset_id=?", [.text(target), .text(op.context.id.uuidString), .text(assetID)])
+            }
+            if let fileID = ref.sourceFileID {
+                try execute("UPDATE live_photo_import_receipt SET handled_target_id=? WHERE file_id=? AND source_revision=? AND context_id=?", [.text(target), .text(fileID.uuidString), .text(ref.revision), .text(op.context.id.uuidString)])
+            }
         }
         for id in op.sourceFileIDs {
             try execute("UPDATE live_photo_observation SET handled_context_id=?,handled_target_id=? WHERE file_id=? AND current=1", [.text(op.context.id.uuidString), .text(target), .text(id.uuidString)])
@@ -2586,6 +2826,9 @@ public final class SyncStore: @unchecked Sendable {
                 retry_count=0,next_retry_at=NULL,is_live_photo=excluded.is_live_photo,descriptor=excluded.descriptor
                 WHERE live_photo_inventory_item.revision != excluded.revision OR live_photo_inventory_item.status IN ('deleted','needsDescriptor','staleNeedsDescriptor') OR live_photo_inventory_item.descriptor IS NULL
                 """, [.text(context.id.uuidString), .text(asset.assetID), .text(asset.revision), .int64(asset.isLivePhoto ? 1 : 0), .blob(try self.encoder.encode(asset))])
+            for row in try rows("SELECT attempt_id FROM live_photo_import_receipt WHERE context_id=? AND asset_id=? AND confirmed=1 AND valid=1", [.text(context.id.uuidString), .text(asset.assetID)]) {
+                try adoptOwnImportReceiptSync(attemptID: text(row[0]))
+            }
         }
         if trusted { try establishLivePhotoAnchors(context: context, assetIDs: assets.map(\.assetID)) }
     }
@@ -2596,7 +2839,13 @@ public final class SyncStore: @unchecked Sendable {
     }
     func nextLivePhotoInventoryItem(context: LibraryContext, now: Date, preferNative: Bool = true) async throws -> LivePhotoAssetDescriptor? {
         try await perform {
-            guard let row = try self.one("SELECT descriptor FROM live_photo_inventory_item WHERE context_id=? AND descriptor IS NOT NULL AND (status='queued' OR (status='unresolved' AND next_retry_at <= ?)) ORDER BY CASE WHEN is_live_photo=? THEN 0 ELSE 1 END,CASE status WHEN 'queued' THEN 0 ELSE 1 END,asset_id LIMIT 1", [.text(context.id.uuidString), .double(now.timeIntervalSince1970), .int64(preferNative ? 1 : 0)]) else { return nil }
+            guard let row = try self.one("""
+                SELECT descriptor FROM live_photo_inventory_item i WHERE context_id=? AND descriptor IS NOT NULL
+                AND (status='queued' OR (status='unresolved' AND next_retry_at <= ?))
+                AND NOT EXISTS (SELECT 1 FROM live_photo_import_receipt r WHERE r.context_id=i.context_id AND r.asset_id=i.asset_id
+                  AND r.confirmed=0 AND r.valid=1 AND r.attempt_id IN (SELECT value FROM json_each(?)))
+                ORDER BY CASE WHEN is_live_photo=? THEN 0 ELSE 1 END,CASE status WHEN 'queued' THEN 0 ELSE 1 END,asset_id LIMIT 1
+                """, [.text(context.id.uuidString), .double(now.timeIntervalSince1970), .blob(try self.encoder.encode(Array(self.pendingOwnImports.keys))), .int64(preferNative ? 1 : 0)]) else { return nil }
             return try self.decoder.decode(LivePhotoAssetDescriptor.self, from: self.blob(row[0]))
         }
     }
@@ -2608,24 +2857,32 @@ public final class SyncStore: @unchecked Sendable {
     }
     func recordLivePhotoInventoryResult(context: LibraryContext, assetID: String, revision: String, observations: [LivePhotoObservation], retryPolicy: LivePhotoInventoryRetryPolicy, expectedGeneration: Int64? = nil, observationsAreCurrent: @escaping @Sendable () throws -> Bool = { true }) async throws {
         try await perform { try self.transaction {
-            guard let row = try self.one("SELECT revision,review_generation FROM live_photo_inventory_item WHERE context_id=? AND asset_id=? AND status IN ('queued','unresolved')", [.text(context.id.uuidString), .text(assetID)]), try self.text(row[0]) == revision,
-                  try expectedGeneration == nil || expectedGeneration == self.int64(row[1]) else { throw LivePhotoReadDeferred.resourceChanged }
-            guard try observationsAreCurrent(), observations.allSatisfy({ $0.resource.assetID == assetID && $0.resource.revision == revision }) else { throw PhotoKitGatewayError.libraryChanged }
-            let retryDate: Binding
-            switch retryPolicy {
-            case .automatic(let date): retryDate = .double(date.timeIntervalSince1970)
-            case .requiresAttention: retryDate = .null
-            }
-            let failures = observations.filter { if case .unresolved = $0.inspection { return true }; return false }
-            let resourceLimitSkipped = !failures.isEmpty && failures.allSatisfy { ($0.resourceLimitBytes ?? 0) > 0 }
-            let unresolved = observations.isEmpty || (!failures.isEmpty && !resourceLimitSkipped)
-            try self.establishLivePhotoAnchors(context: context, assetIDs: [assetID])
-            for observation in observations {
-                try self.saveLivePhotoObservationSync(observation)
-            }
-            let status = resourceLimitSkipped ? "resourceLimitSkipped" : unresolved ? "unresolved" : "checked"
-            try self.execute("UPDATE live_photo_inventory_item SET status=?,processed_once=MAX(processed_once,?),retry_count=retry_count+?,next_retry_at=? WHERE context_id=? AND asset_id=? AND revision=?", [.text(status), .int64(unresolved ? 0 : 1), .int64(unresolved ? 1 : 0), unresolved ? retryDate : .null, .text(context.id.uuidString), .text(assetID), .text(revision)])
+            try self.recordLivePhotoInventoryResultSync(context: context, assetID: assetID, revision: revision,
+                observations: observations, retryPolicy: retryPolicy, expectedGeneration: expectedGeneration,
+                observationsAreCurrent: observationsAreCurrent)
         } }
+    }
+
+    private func recordLivePhotoInventoryResultSync(context: LibraryContext, assetID: String, revision: String,
+        observations: [LivePhotoObservation], retryPolicy: LivePhotoInventoryRetryPolicy, expectedGeneration: Int64?,
+        allowChecked: Bool = false, observationsAreCurrent: @Sendable () throws -> Bool) throws {
+        guard let row = try self.one("SELECT revision,review_generation FROM live_photo_inventory_item WHERE context_id=? AND asset_id=? AND (status IN ('queued','unresolved') OR (?=1 AND status='checked'))", [.text(context.id.uuidString), .text(assetID), .int64(allowChecked ? 1 : 0)]), try self.text(row[0]) == revision,
+              try expectedGeneration == nil || expectedGeneration == self.int64(row[1]) else { throw LivePhotoReadDeferred.resourceChanged }
+        guard try observationsAreCurrent(), observations.allSatisfy({ $0.resource.assetID == assetID && $0.resource.revision == revision }) else { throw PhotoKitGatewayError.libraryChanged }
+        let retryDate: Binding
+        switch retryPolicy {
+        case .automatic(let date): retryDate = .double(date.timeIntervalSince1970)
+        case .requiresAttention: retryDate = .null
+        }
+        let failures = observations.filter { if case .unresolved = $0.inspection { return true }; return false }
+        let resourceLimitSkipped = !failures.isEmpty && failures.allSatisfy { ($0.resourceLimitBytes ?? 0) > 0 }
+        let unresolved = observations.isEmpty || (!failures.isEmpty && !resourceLimitSkipped)
+        try self.establishLivePhotoAnchors(context: context, assetIDs: [assetID])
+        for observation in observations {
+            try self.saveLivePhotoObservationSync(observation)
+        }
+        let status = resourceLimitSkipped ? "resourceLimitSkipped" : unresolved ? "unresolved" : "checked"
+        try self.execute("UPDATE live_photo_inventory_item SET status=?,processed_once=MAX(processed_once,?),retry_count=retry_count+?,next_retry_at=? WHERE context_id=? AND asset_id=? AND revision=?", [.text(status), .int64(unresolved ? 0 : 1), .int64(unresolved ? 1 : 0), unresolved ? retryDate : .null, .text(context.id.uuidString), .text(assetID), .text(revision)])
     }
     func retryLivePhotoInventoryAttention(context: LibraryContext, now: Date) async throws -> Int {
         try await perform { try self.transaction {
@@ -2665,9 +2922,15 @@ public final class SyncStore: @unchecked Sendable {
 
     private func migrate() throws {
         let originalVersion = try pragmaUserVersion()
-        guard originalVersion <= 13 else { throw SyncStoreError.unsupportedSchema(originalVersion) }
-        if originalVersion == 13 { return }
+        guard originalVersion <= 14 else { throw SyncStoreError.unsupportedSchema(originalVersion) }
+        if originalVersion == 14 { return }
         try transaction {
+            if originalVersion == 13 {
+                try execute(Self.livePhotoImportSchema)
+                try addPhotosInsertionColumn()
+                try execute("PRAGMA user_version = 14")
+                return
+            }
             if originalVersion < 11 {
                 try migrateThroughV10()
                 if !(try rows("PRAGMA table_info(file_record)", []).map { try text($0[1]) }).contains("live_photo_operation_id") {
@@ -2699,7 +2962,9 @@ public final class SyncStore: @unchecked Sendable {
             // Partial historical observations cannot reconstruct facts already lost by v12.
             try execute("UPDATE live_photo_inventory_item SET processed_once=1 WHERE status IN ('checked','resourceLimitSkipped')")
             try execute(Self.livePhotoHistorySchema)
-            try execute("PRAGMA user_version = 13")
+            try execute(Self.livePhotoImportSchema)
+            try addPhotosInsertionColumn()
+            try execute("PRAGMA user_version = 14")
         }
     }
 
@@ -2814,6 +3079,21 @@ public final class SyncStore: @unchecked Sendable {
         }
     }
 
+    private func addPhotosInsertionColumn() throws {
+        if !(try rows("PRAGMA table_info(photos_content_change)", []).map { try text($0[1]) }).contains("pure_inserted") {
+            try execute("ALTER TABLE photos_content_change ADD COLUMN pure_inserted INTEGER NOT NULL DEFAULT 0")
+        }
+    }
+    private static let livePhotoImportSchema = """
+    CREATE TABLE IF NOT EXISTS live_photo_import_receipt (
+     attempt_id TEXT PRIMARY KEY, file_id TEXT NOT NULL REFERENCES file_record(id) ON DELETE CASCADE, source_revision TEXT NOT NULL,
+     media_kind TEXT NOT NULL, content_identifier TEXT, role TEXT, payload BLOB NOT NULL,
+     context_id TEXT, context_epoch INTEGER, asset_id TEXT, confirmed INTEGER NOT NULL DEFAULT 0,
+     valid INTEGER NOT NULL DEFAULT 1, bound_revision TEXT, handled_target_id TEXT
+    );
+    CREATE INDEX IF NOT EXISTS live_photo_import_asset ON live_photo_import_receipt(context_id,asset_id);
+    CREATE INDEX IF NOT EXISTS live_photo_import_identity ON live_photo_import_receipt(context_id,content_identifier);
+    """
     private static let livePhotoHistorySchema = """
     CREATE TABLE IF NOT EXISTS live_photo_history_cursor (
      context_id TEXT PRIMARY KEY, context_epoch INTEGER NOT NULL, receipt_version INTEGER NOT NULL, token BLOB,
@@ -2893,7 +3173,7 @@ public final class SyncStore: @unchecked Sendable {
     CREATE TABLE IF NOT EXISTS photos_content_change (
       context_id TEXT NOT NULL, context_epoch INTEGER NOT NULL, run_id TEXT NOT NULL,
       asset_id TEXT NOT NULL, generation INTEGER NOT NULL, removed INTEGER NOT NULL,
-      content_changed INTEGER NOT NULL,
+      content_changed INTEGER NOT NULL, pure_inserted INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(context_id, context_epoch, run_id, asset_id)
     );
     CREATE INDEX IF NOT EXISTS photos_content_change_asset ON photos_content_change(context_id, context_epoch, asset_id, content_changed);
