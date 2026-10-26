@@ -3,6 +3,28 @@ import XCTest
 import SQLite3
 
 final class StoreTests: XCTestCase {
+    func testPSDExclusionRemovesOnlyDefinitelyUncommittedPSD() async throws {
+        let root = try makeRoot(), database = root.appendingPathComponent("state.sqlite")
+        let store = try SyncStore(url: database), sourceID = try await store.registerSource(url: root)
+        for name in ["pending.PSD", "retry.psd", "unknown.psd", "success.psd", "pending.jpg"] {
+            let id = try await store.save(source(sourceID: sourceID, root: root, relativePath: name), decision: .importNew)
+            let attempt = UUID()
+            if name != "pending.PSD" && name != "pending.jpg" {
+                try await store.beginAttempt(fileID: id, attemptID: attempt)
+            }
+            if name == "retry.psd" {
+                try await store.recordRetry(fileID: id, attemptID: attempt, nextRetry: Date(), error: "synthetic failure", definitelyNotCommitted: true)
+            }
+            if name == "success.psd" { try await store.markImported(fileID: id, attemptID: attempt, identifier: "synthetic-success") }
+            let removed = try await store.removeExcludedPSDPending(fileID: id)
+            XCTAssertEqual(removed, name == "pending.PSD" || name == "retry.psd", name)
+            let record = try await store.file(sourceID: sourceID, relativePath: name)
+            if name == "unknown.psd" { XCTAssertEqual(record?.state, .importing); XCTAssertEqual(record?.attemptID, attempt) }
+            if name == "success.psd" { XCTAssertEqual(record?.state, .imported); XCTAssertEqual(record?.successID, "synthetic-success") }
+            if name == "pending.jpg" { XCTAssertEqual(record?.state, .pending) }
+        }
+    }
+
     func testCommitPinnedHistoricalSchemasPreserveSuccessAndUnknown() async throws {
         let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Fixtures/SchemaHistory")
         for version in 1...13 {

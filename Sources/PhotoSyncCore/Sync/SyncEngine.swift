@@ -847,10 +847,11 @@ public actor SyncEngine {
         livePhotoDirectoryObserver == nil || submissionState.directoryIsReady(key, roundID: roundID)
     }
     private func canSubmit(_ record: StoredFile, roundID: UUID) -> Bool {
+        record.file.url.pathExtension.lowercased() != "psd" &&
         canSubmit(sourceID: record.file.sourceID) && canSubmitDirectory(.init(file: record.file), roundID: roundID)
     }
     public nonisolated func livePhotoSourceCanSubmit(_ file: SourceFile) -> Bool {
-        submissionState.allows(file)
+        file.url.pathExtension.lowercased() != "psd" && submissionState.allows(file)
     }
 
     private func startDrain(roundID: UUID) {
@@ -868,6 +869,13 @@ public actor SyncEngine {
                 // temporarily blocked row. The next nil-cursor drain handles recovered rows.
                 cursor = record.createdOrder
                 let context = SubmissionContext(roundID: roundID, runID: runID(for: record.file.sourceID, roundID: roundID))
+                if record.file.url.pathExtension.lowercased() == "psd" {
+                    if try await store.removeExcludedPSDPending(fileID: record.id) {
+                        resolveSourceIssue(record.file.sourceID, key: issueKey(for: record.id), runID: context.runID,
+                                           fileID: record.id, announceRecovery: false)
+                    }
+                    continue
+                }
                 guard canSubmit(record, roundID: roundID) else { continue }
                 let source = try await store.source(id: record.file.sourceID)
                 guard source.enabled, canSubmit(record, roundID: roundID) else { continue }

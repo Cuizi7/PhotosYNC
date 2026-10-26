@@ -63,6 +63,7 @@ public struct MetadataReader: MetadataReading {
     }
 
     public static func classification(_ url: URL) -> String {
+        if url.pathExtension.lowercased() == "psd" { return "unsupported" }
         if isRaw(url) { return "raw" }
         if ["xmp", "aae", "thm", "lrv", "srt"].contains(url.pathExtension.lowercased()) { return "sidecar" }
         // Stable built-in formats also work when LaunchServices type registration is unavailable.

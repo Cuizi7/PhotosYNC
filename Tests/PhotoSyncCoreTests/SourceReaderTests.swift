@@ -176,6 +176,20 @@ final class SourceReaderTests: XCTestCase {
         }
     }
 
+    func testPSDIsExcludedBeforeImageIODecodeRegardlessOfCase() async throws {
+        for name in ["document.psd", "document.PSD", "document.PsD"] {
+            let url = URL(fileURLWithPath: "/unreadable-fixture/\(name)")
+            XCTAssertEqual(MetadataReader.classification(url), "unsupported")
+            do {
+                _ = try await MetadataReader().read(url: url, filename: name)
+                XCTFail("PSD must not reach the image reader")
+            } catch MetadataError.unsupported { }
+            catch { XCTFail("Expected policy exclusion before IO, got \(error)") }
+        }
+        XCTAssertEqual(MetadataReader.classification(URL(fileURLWithPath: "/photo.CR3")), "raw")
+        XCTAssertEqual(MetadataReader.classification(URL(fileURLWithPath: "/photo.jpg")), "image")
+    }
+
     func testExplicitTimezoneConvertsFractionalTimeByFlooringUnixSecond() {
         XCTAssertEqual(
             MetadataReader.captureSecond(rawCaptureTime: "1970:01:01 00:00:00.900", offsetTimeOriginal: "+00:00"),

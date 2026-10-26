@@ -430,13 +430,23 @@ public final class SyncStore: @unchecked Sendable {
     /// is safe to remove only when no Photos request was sent or a failure proved non-commit.
     /// Duplicate skips that named this row as a candidate must be reconsidered by normal drain.
     public func removeConfirmedAbsentPending(fileID: UUID) async throws -> Bool {
+        try await removeUncommittedPending(fileID: fileID, requirePSD: false)
+    }
+
+    /// Exclude obsolete PSD work without removing successful or uncertain submissions.
+    public func removeExcludedPSDPending(fileID: UUID) async throws -> Bool {
+        try await removeUncommittedPending(fileID: fileID, requirePSD: true)
+    }
+
+    private func removeUncommittedPending(fileID: UUID, requirePSD: Bool) async throws -> Bool {
         try await perform {
             try self.transaction {
-                guard let row = try self.one("SELECT state, submitted_at, definitely_not_committed FROM file_record WHERE id = ? AND success_id IS NULL",
+                guard let row = try self.one("SELECT state, submitted_at, definitely_not_committed, relative_path FROM file_record WHERE id = ? AND success_id IS NULL",
                                              [.text(fileID.uuidString)]),
                       try self.fileState(row[0]) == .pending else {
                     return false
                 }
+                if requirePSD, !(try self.text(row[3])).lowercased().hasSuffix(".psd") { return false }
                 let definitelyNotCommitted = try self.int64(row[2]) == 1
                 guard self.optionalDouble(row[1]) == nil || definitelyNotCommitted else { return false }
                 let dependents = try self.rows("""

@@ -5,6 +5,37 @@ import SQLite3
 @testable import PhotoSyncCore
 
 final class EngineTests: XCTestCase {
+    func testPSDScanDoesNotImportOrCountAndOldPendingCannotBypassExclusion() async throws {
+        for historicalPending in [false, true] {
+            let f = try await makeEngineFixture(sourceCount: 1)
+            defer { try? FileManager.default.removeItem(at: f.databaseURL.deletingLastPathComponent()) }
+            let url = f.directories[0].appendingPathComponent("document.PSD")
+            // Readable bytes prove the policy, rather than a decoder failure,
+            // prevents a file named PSD from entering Photos.
+            try FileManager.default.copyItem(at: f.directories[0].appendingPathComponent("same.jpg"), to: url)
+            if historicalPending {
+                let file = SourceFile(sourceID: f.sourceIDs[0], relativePath: "document.PSD", url: url,
+                    stamp: try await DirectoryReader().stamp(of: url), metadata: media("document.PSD"))
+                _ = try await f.store.save(file, decision: .importNew)
+            }
+            await f.engine.scan(sourceIDs: f.sourceIDs)
+            let snapshot = await f.engine.snapshot(), creates = await f.photos.createCount
+            XCTAssertEqual(creates, 1, "Only the normal JPEG may be imported")
+            XCTAssertEqual(snapshot.latestScan.checkedCandidates, 1)
+            XCTAssertEqual(snapshot.latestScan.newlyImported, 1)
+            XCTAssertEqual(snapshot.summary?.skipped, 0)
+            let psd = try await f.store.file(sourceID: f.sourceIDs[0], relativePath: "document.PSD")
+            XCTAssertNil(psd)
+            XCTAssertEqual(snapshot.summary?.pending, 0)
+            let jpegRecord = try await f.store.file(sourceID: f.sourceIDs[0], relativePath: "same.jpg")
+            let jpeg = try XCTUnwrap(jpegRecord)
+            XCTAssertTrue(f.engine.livePhotoSourceCanSubmit(jpeg.file))
+            let excluded = SourceFile(sourceID: f.sourceIDs[0], relativePath: "document.PSD", url: url,
+                stamp: jpeg.file.stamp, metadata: media("document.PSD"))
+            XCTAssertFalse(f.engine.livePhotoSourceCanSubmit(excluded))
+        }
+    }
+
     func testStorageLockAfterPhotosSuccessRecoversWithoutDuplicateCreate() async throws {
         let f = try await makeEngineFixture(sourceCount: 1), gate = EngineTestGate()
         defer { try? FileManager.default.removeItem(at: f.databaseURL.deletingLastPathComponent()) }
