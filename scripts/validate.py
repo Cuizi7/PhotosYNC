@@ -90,6 +90,7 @@ def parser() -> argparse.ArgumentParser:
         help="release: maximum mixed sample (default); full: all four scale/distribution samples.",
     )
     argument_parser.add_argument("--ui-profile", choices=("none", "native"), default="none")
+    argument_parser.add_argument("--native-evidence", type=Path, help="Previously captured and reviewed same-source native evidence; no foreground actions.")
     argument_parser.add_argument("--ui-allow-focus", action="store_true",
                                  help="Explicitly permit the isolated native UI host to take focus.")
     argument_parser.add_argument(
@@ -119,7 +120,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         output_dir.mkdir()
         output_created = True
         validate(source_root=source_root, output_dir=output_dir, derived_data=arguments.derived_data,
-                 scale_profile=arguments.scale_profile, ui_profile=arguments.ui_profile, ui_allow_focus=arguments.ui_allow_focus)
+                 scale_profile=arguments.scale_profile, ui_profile=arguments.ui_profile, ui_allow_focus=arguments.ui_allow_focus, native_evidence_dir=arguments.native_evidence)
     except (OSError, ValidationError, json.JSONDecodeError) as error:
         if output_created:
             write_failure(output_dir, error)
@@ -156,7 +157,7 @@ def prepare_paths(*, source_root: Path, output_dir: Path, derived_data: Path) ->
 
 
 def validate(*, source_root: Path, output_dir: Path, derived_data: Path, scale_profile: str = "release",
-             ui_profile: str = "none", ui_allow_focus: bool = False) -> None:
+             ui_profile: str = "none", ui_allow_focus: bool = False, native_evidence_dir: Path | None = None) -> None:
     started = time.monotonic()
     deadline = started + CANONICAL_BUDGET_SECONDS[scale_profile]
     if inherited := os.environ.get("PHOTOSYNC_VALIDATION_DEADLINE"):
@@ -165,7 +166,9 @@ def validate(*, source_root: Path, output_dir: Path, derived_data: Path, scale_p
         if not math.isfinite(inherited_deadline): raise ValidationError("Invalid inherited validation deadline")
         deadline = min(deadline, inherited_deadline)
     run = functools.partial(run_command, deadline=deadline)
-    if ui_profile == "native" and not ui_allow_focus:
+    if native_evidence_dir is not None and ui_profile != "native":
+        raise ValidationError("--native-evidence requires --ui-profile native")
+    if ui_profile == "native" and native_evidence_dir is None and not ui_allow_focus:
         raise ValidationError("Native UI requires explicit --ui-allow-focus; no foreground actions were attempted.")
     environment = child_environment()
     for name in ("PHOTOSYNC_SCALE_REPRESENTATIONS", "PHOTOSYNC_SCALE_HISTORY", "PHOTOSYNC_SCALE_BUILD_CONFIGURATION"):
@@ -243,11 +246,18 @@ def validate(*, source_root: Path, output_dir: Path, derived_data: Path, scale_p
     native_phases = []
     native_evidence = None
     if ui_profile == "native":
-        print(f"Native UI review will appear at {output_dir / 'native/index.html'}", flush=True)
-        native = run([sys.executable, "Tests/UIReview/run-native-scenes.py", "--derived-data", str(derived_data),
-            "--output-dir", str(output_dir / "native"), "--allow-focus", "--timeout", str(min(480, deadline - time.monotonic()))],
-            cwd=source_root, environment=environment, log_path=output_dir / "native.log", timeout_seconds=480, label="native Settings/MenuBarExtra review")
-        native_phases.append(phase_record("native-ui", native, output_dir))
+        spec = importlib.util.spec_from_file_location("photosync_native_gate", source_root / "Tests/UIReview/run-native-scenes.py")
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        if native_evidence_dir is not None:
+            try: module.import_evidence(native_evidence_dir, output_dir / "native", source_root)
+            except (KeyError, TypeError, ValueError) as error: raise ValidationError(str(error)) from error
+        else:
+            print(f"Native UI review will appear at {output_dir / 'native/index.html'}", flush=True)
+            native = run([sys.executable, "Tests/UIReview/run-native-scenes.py", "--derived-data", str(derived_data),
+                "--output-dir", str(output_dir / "native"), "--allow-focus", "--timeout", str(min(480, deadline - time.monotonic()))],
+                cwd=source_root, environment=environment, log_path=output_dir / "native.log", timeout_seconds=480, label="native Settings/MenuBarExtra capture")
+            native_phases.append(phase_record("native-ui", native, output_dir))
+            raise ValidationError("Native capture is pending offline review; finalize it, then rerun with --native-evidence. No release was approved.")
         native_evidence = {"result":"native/native-scenes.json", "sha256":sha256_file(output_dir / "native/native-scenes.json")}
 
     xctest = run(
@@ -544,9 +554,7 @@ def validate_portable_evidence(evidence: dict, output: Path, *, expected_ui_prof
             review = native.get("review", {})
             review_path = path.parent / "ui-review.json"
             if review.get("sha256") != sha256_file(review_path): raise ValueError("Native review receipt changed")
-            receipt = read_json(review_path)
-            if not native["reviewStartedAt"] <= receipt.get("reviewedAt", 0) <= native["reviewDeadline"]: raise ValueError("Native review was not timely")
-            module.validate_review(native, receipt, path.parent, check_deadline=False)
+            module.validate_evidence(path.parent, source_root, require_review=True)
         except (KeyError, TypeError, ValueError) as error: raise ValidationError(str(error)) from error
     elif evidence.get("native_ui") is not None: raise ValidationError("Unselected UI evidence cannot be mixed into a run")
 

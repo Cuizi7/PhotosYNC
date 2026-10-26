@@ -10,18 +10,21 @@ fail() {
 scale_profile=release
 ui_profile=none
 ui_allow_focus=0
+native_evidence=''
 original_args=("$@")
 while (( $# )); do
   case "$1" in
     --scale-profile) scale_profile="${2:-}"; (( $# >= 2 )) || fail 'Missing scale profile' 64; shift 2 ;;
     --ui-profile) ui_profile="${2:-}"; (( $# >= 2 )) || fail 'Missing UI profile' 64; shift 2 ;;
     --ui-allow-focus) ui_allow_focus=1; shift ;;
-    *) fail 'Usage: scripts/package-release.sh [--scale-profile release|full] [--ui-profile none|native] [--ui-allow-focus]' 64 ;;
+    --native-evidence) native_evidence="${2:-}"; (( $# >= 2 )) || fail 'Missing native evidence path' 64; native_evidence="${native_evidence:A}"; shift 2 ;;
+    *) fail 'Usage: scripts/package-release.sh [--scale-profile release|full] [--ui-profile none|native] [--ui-allow-focus] [--native-evidence <directory>]' 64 ;;
   esac
 done
 [[ "$scale_profile" == release || "$scale_profile" == full ]] || fail 'Invalid scale profile' 64
 [[ "$ui_profile" == none || "$ui_profile" == native ]] || fail 'Invalid UI profile' 64
-[[ "$ui_profile" != native || "$ui_allow_focus" == 1 ]] || fail 'Native UI needs explicit --ui-allow-focus' 64
+[[ -z "$native_evidence" || "$ui_profile" == native ]] || fail 'Native evidence requires --ui-profile native' 64
+[[ "$ui_profile" != native || "$ui_allow_focus" == 1 || -n "$native_evidence" ]] || fail 'Native capture needs explicit --ui-allow-focus or reviewed --native-evidence' 64
 package_budget=2100
 [[ "$scale_profile" != full ]] || package_budget=2400
 if [[ -z "${PHOTOSYNC_PACKAGE_PARENT:-}" ]]; then
@@ -30,6 +33,7 @@ fi
 [[ "$PHOTOSYNC_PACKAGE_PARENT" == "$PPID" && -n "${PHOTOSYNC_VALIDATION_DEADLINE:-}" ]] || fail 'Missing owned packaging deadline controller' 70
 ui_args=(--ui-profile "$ui_profile")
 [[ "$ui_allow_focus" == 0 ]] || ui_args+=(--ui-allow-focus)
+[[ -z "$native_evidence" ]] || ui_args+=(--native-evidence "$native_evidence")
 
 cd "${0:A:h:h}"
 release_name=0.3.0-beta12

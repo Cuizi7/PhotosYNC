@@ -42,26 +42,37 @@ work/test-environment/venv/bin/python scripts/validate.py \
 
 ## UI 验收
 
-UI 改动把完整命令改为 `--ui-profile native --ui-allow-focus`；没有本次焦点授权时不能使用该开关。需已登录桌面和执行器所需权限；脚本不改系统权限，缺能力报 `blocked_environment`。XCUITest 只操作独立 QA bundle、fake Photos 和真实 Settings/MenuBarExtra scene；目前 runner 支持 macOS 14+。
-
-U01–U06 覆盖浅深色、单/双任务、已知/未知进度、错误/恢复/暂停、真实 hover、五次重开、文字选择/滚动及跨进程内存档持久化。只截 QA 自己的窗口；hover 必须由悬停打开并离开关闭，不能用点击补过；方向检查含翻转负对照，OCR 自动纠正不是证明。
-
-出现 `NATIVE_REVIEW_PENDING` 后查看 `native/index.html`，在 180 秒内逐帧填写 `review-decisions.json` 的 reviewer、pass/fail 与观察，再记录：
+原生捕捉和离线审核分开。先提交源码并 `build-for-testing`，再用同一源码的 Debug/Core 执行捕捉（需要本轮焦点授权，与其他测试错峰）：
 
 ```sh
 work/test-environment/venv/bin/python Tests/UIReview/run-native-scenes.py \
-  --record-review "$PWD/work/validation-full/native/review-decisions.json" \
-  --manifest "$PWD/work/validation-full/native/native-scenes.json"
+  --derived-data "$PWD/work/ui-derived" \
+  --output-dir "$PWD/work/native-capture" --allow-focus --timeout 480
 ```
 
-可在捕捉时提前看已完成的帧。缺帧、过期、像素/二进制变化或他轮记录不接受。smoke、settings-only、离屏渲染不满足完整 native 门槛；人工验收只能覆盖明确看过的场景。
+前台最多 8 分钟；仅操作独立 QA bundle、fake Photos 和真实 Settings/MenuBarExtra。捕捉结束会关闭 QA 并释放前台，`NATIVE_REVIEW_PENDING` 仅表示证据待审核，不能发布。需已登录且解锁的桌面和执行器权限；脚本不改系统权限。目前 runner 支持 macOS 14+。
+
+U01–U06 覆盖浅深色、单/双任务、已知/未知进度、错误/恢复/暂停、真实 hover、五次重开、文字选择/滚动及跨进程内存档持久化。只截 QA 自己的窗口；hover 必须悬停打开、离开关闭，不能点击补过；方向检查含翻转负对照，OCR 自动纠正不是证明。
+
+查看 `work/native-capture/index.html`，逐帧填写 `review-decisions.json` 的 reviewer、pass/fail 与观察，再离线完成审核：
+
+```sh
+work/test-environment/venv/bin/python Tests/UIReview/run-native-scenes.py \
+  --record-review "$PWD/work/native-capture/review-decisions.json" \
+  --manifest "$PWD/work/native-capture/native-scenes.json"
+```
+
+离线审核没有 180 秒回执限制，可中断后继续；每次都重核完整源码、场景、App/Core、XCTest 日志、全部图片及人工回执的哈希。缺帧、改图、源码变化、他轮回执均拒绝，不能修改旧证据冒充新源码。smoke、settings-only、离屏渲染不满足完整门槛。人工验收只覆盖实际看过的场景。
+
+完整验收使用 `--ui-profile native --native-evidence "$PWD/work/native-capture"` 导入同源已审核证据，全程后台。未提供证据而选择 `--ui-allow-focus` 时，只捕捉并保存待审核资料，验收停止；离线审核后可带证据重新运行，无需重占前台。
 
 ## 打包与升级
 
 ```sh
-# profile 按改动选择；UI 参数仅在该轮已获授权时添加
+# profile 按改动选择；使用同一已提交源码的已审核证据
 PATH="$PWD/work/test-environment/venv/bin:$PATH" \
-  scripts/package-release.sh --scale-profile full --ui-profile native --ui-allow-focus
+  scripts/package-release.sh --scale-profile full --ui-profile native \
+    --native-evidence "$PWD/work/native-capture"
 ```
 
 脚本从干净已提交源码归档，在归档内完整验收后正常构建 Universal Release，核对版本/channel/build、App/Core 双架构、模型、图标、逐层签名、DMG、provenance 和 SHA256。已有目录/锁不覆盖，失败不留成功包；不安装或启动生产 App。包内发行说明来自根 [CHANGELOG](../../CHANGELOG.md)。

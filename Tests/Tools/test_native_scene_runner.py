@@ -3,6 +3,7 @@ import json
 import http.client
 from pathlib import Path
 import tempfile
+import shutil
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -39,7 +40,7 @@ class NativeSceneRunnerTests(unittest.TestCase):
     def test_review_requires_current_identity_every_frame_and_explicit_verdict(self):
         frame = self.root / "current.png"; frame.write_bytes(b"fixture-image")
         manifest = {"runID":"r", "sourceManifestSHA256":"s", "binarySHA256":"b", "scenarioManifestSHA256":"m",
-                    "reviewDeadline":4102444800, "frames":[{"file":frame.name,"sha256":self.gate.digest(frame)}]}
+                    "captureSHA256":"capture", "reviewDeadline":4102444800, "frames":[{"file":frame.name,"sha256":self.gate.digest(frame)}]}
         decisions = {k:manifest[k] for k in self.gate.IDENTITY_FIELDS}
         decisions["frames"] = [{"file":frame.name,"sha256":self.gate.digest(frame),"reviewer":"reviewer","verdict":"pass","comment":"Viewed actual pixels"}]
         self.gate.validate_review(manifest, decisions, self.root)
@@ -51,15 +52,90 @@ class NativeSceneRunnerTests(unittest.TestCase):
         frame.write_bytes(b"changed pixels")
         with self.assertRaises(ValueError): self.gate.validate_review(manifest, decisions, self.root)
 
-    def test_expired_review_and_symlink_capture_are_refused(self):
+    def test_offline_review_ignores_elapsed_capture_deadline_but_rejects_symlinks(self):
         outside = self.root / "outside.png"; outside.write_bytes(b"pixels")
         (self.root / "alias.png").symlink_to(outside)
         with self.assertRaises(ValueError): self.gate.regular_child(self.root, "alias.png")
         with self.assertRaises(ValueError): self.gate.regular_child(self.root, "../outside.png")
         manifest = dict.fromkeys(self.gate.IDENTITY_FIELDS, "identity")
         manifest.update(reviewDeadline=1, frames=[])
-        with self.assertRaisesRegex(ValueError, "expired"):
-            self.gate.validate_review(manifest, dict(manifest), self.root)
+        self.gate.validate_review(manifest, dict(manifest), self.root)
+
+    def offline_fixture(self):
+        source = self.root / "source"; (source / "scripts").mkdir(parents=True)
+        shutil.copy2(SCRIPT.parents[2] / "scripts/validate.py", source / "scripts/validate.py")
+        matrix_path = source / "Tests/UIReview/native-scenarios.json"; matrix_path.parent.mkdir(parents=True)
+        matrix = {"scenarios":[{"id":"U01","steps":["ready"]}], "appearances":["light"], "requiredMenuFrames":[]}
+        matrix_path.write_text(json.dumps(matrix))
+        evidence = self.root / "native"; evidence.mkdir()
+        image = Image.new("RGB", (100, 50), "white"); ImageDraw.Draw(image).rectangle((10, 10, 90, 40),fill="black")
+        image.save(evidence / "frame.png")
+        bundle = evidence / "PhotosYNC Native Review.app"
+        binary = bundle / "Contents/MacOS/QA"; core = bundle / "Contents/Frameworks/PhotoSyncCore.framework/PhotoSyncCore"
+        binary.parent.mkdir(parents=True); core.parent.mkdir(parents=True)
+        binary.write_bytes(b"QA"); core.write_bytes(b"Core")
+        log = evidence / "xctest.log"
+        log.write_text("Test Case '-[PhotoSyncNativeSceneUITests.NativeSceneUITests testNativeScenes]' passed (1 second).\nExecuted 1 test, with 0 failures\n** TEST EXECUTE SUCCEEDED **\n")
+        validator = self.gate.load_module("offline_fixture_validator", source / "scripts/validate.py")
+        manifest = {"runID":"run", "reviewProtocol":2, "sourceManifestSHA256":validator.build_source_manifest(source).digest,
+                    **self.gate.native_identity(bundle,"QA"), "appExecutable":"QA", "engine":"xcuitest", "scope":"native",
+                    "scenarioManifestSHA256":self.gate.digest(matrix_path), "uiTestLogSHA256":self.gate.digest(log),
+                    "status":"pending_review", "reviewStartedAt":1,
+                    "frames":[{"step":"U01/ready","appearance":"light","windowKind":"Settings","file":"frame.png",
+                               "sha256":self.gate.digest(evidence / "frame.png"),"text":["Ready"],"expectedText":["Ready"],
+                               "actions":["occluded-window-input-refused"]}]}
+        manifest["captureSHA256"] = self.gate.capture_digest(manifest)
+        self.gate.write(evidence / "native-owner.json", {"runID":"run","active":False})
+        self.gate.write(evidence / "native-scenes.json", manifest)
+        decisions = {k:manifest[k] for k in self.gate.IDENTITY_FIELDS}
+        decisions["frames"] = [{"file":"frame.png","sha256":manifest["frames"][0]["sha256"],"reviewer":"reviewer","verdict":"pass","comment":"Viewed actual pixels"}]
+        self.gate.write(evidence / "review-decisions.json", decisions)
+        return source, evidence, manifest
+
+    def test_offline_finalize_can_resume_and_pending_is_not_passed(self):
+        source, evidence, _ = self.offline_fixture()
+        with self.assertRaisesRegex(ValueError, "review"):
+            self.gate.validate_evidence(evidence, source, require_review=True)
+        self.gate.finalize_review(evidence / "native-scenes.json", evidence / "review-decisions.json", source)
+        self.gate.validate_evidence(evidence, source, require_review=True)
+        copied = self.root / "canonical-native"
+        self.gate.import_evidence(evidence, copied, source)
+        self.gate.validate_evidence(copied, source, require_review=True)
+        # Repeating finalization is safe and never touches the GUI.
+        self.gate.finalize_review(evidence / "native-scenes.json", evidence / "review-decisions.json", source)
+
+    def test_offline_review_refuses_changed_source_pixels_binary_and_log(self):
+        source, evidence, _ = self.offline_fixture()
+        for path in [source / "new-code.swift", evidence / "frame.png",
+                     evidence / "PhotosYNC Native Review.app/Contents/Frameworks/PhotoSyncCore.framework/PhotoSyncCore", evidence / "xctest.log", source / "Tests/UIReview/native-scenarios.json"]:
+            with self.subTest(path=path.name):
+                before = path.read_bytes() if path.exists() else None
+                path.write_bytes(b"changed")
+                with self.assertRaises(ValueError):
+                    self.gate.finalize_review(evidence / "native-scenes.json", evidence / "review-decisions.json", source)
+                if before is None: path.unlink()
+                else: path.write_bytes(before)
+        self.assertEqual(json.loads((evidence / "native-scenes.json").read_text())["status"],"pending_review")
+
+    def test_import_rejects_output_nested_inside_its_evidence(self):
+        source, evidence, _ = self.offline_fixture()
+        self.gate.finalize_review(evidence / "native-scenes.json", evidence / "review-decisions.json", source)
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            self.gate.import_evidence(evidence, evidence / "canonical/native", source)
+        self.assertFalse((evidence / "canonical").exists())
+
+    def test_offline_review_rejects_tampered_manifest_and_wrong_run_receipt(self):
+        source, evidence, manifest = self.offline_fixture()
+        changed = json.loads(json.dumps(manifest)); changed["frames"][0]["expectedText"] = ["Other"]
+        self.gate.write(evidence / "native-scenes.json", changed)
+        with self.assertRaisesRegex(ValueError, "manifest changed"):
+            self.gate.validate_evidence(evidence, source, require_review=False)
+        self.gate.write(evidence / "native-scenes.json", manifest)
+        decisions = json.loads((evidence / "review-decisions.json").read_text()); decisions["runID"] = "another-run"
+        self.gate.write(evidence / "review-decisions.json", decisions)
+        with self.assertRaisesRegex(ValueError, "identity"):
+            self.gate.finalize_review(evidence / "native-scenes.json", evidence / "review-decisions.json", source)
+        self.assertFalse((evidence / "ui-review.json").exists())
 
     def test_matrix_needs_real_settings_menu_and_hover_without_fallback(self):
         matrix = {"scenarios":[{"id":"U01","steps":["tasksMixed"]}], "appearances":["light"], "requiredMenuFrames":["U01/tasksMixed"]}

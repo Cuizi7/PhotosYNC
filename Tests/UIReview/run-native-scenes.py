@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Bounded native Settings/MenuBarExtra capture and explicit per-frame review.
 
-This is not a screenshot generator that stamps itself approved. The same process
-waits for a separately recorded, current-run review before returning success.
+Capture closes its owned QA processes before returning pending evidence. A separate
+offline review must pass the same source, binary and pixel identities before release.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import plistlib
 import re
 import secrets
 import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -29,7 +30,7 @@ import uuid
 
 from PIL import Image, ImageChops, ImageStat
 
-IDENTITY_FIELDS = ("runID", "sourceManifestSHA256", "binarySHA256", "scenarioManifestSHA256")
+IDENTITY_FIELDS = ("runID", "sourceManifestSHA256", "binarySHA256", "scenarioManifestSHA256", "captureSHA256")
 CAPTURE_SECONDS = 300
 CAPTURE_DRIVER_SECONDS = 330
 
@@ -103,8 +104,7 @@ def validate_matrix(frames: list[dict], matrix: dict, *, settings_only: bool = F
         raise ValueError("Native input isolation needs its real occlusion negative control")
 
 
-def validate_review(manifest: dict, decisions: dict, root: Path, *, check_deadline: bool = True) -> None:
-    if check_deadline and time.time() > manifest["reviewDeadline"]: raise ValueError("Native review deadline expired")
+def validate_review(manifest: dict, decisions: dict, root: Path) -> None:
     if any(decisions.get(key) != manifest.get(key) for key in IDENTITY_FIELDS):
         raise ValueError("Stale native review identity")
     expected = {row["file"]: row["sha256"] for row in manifest["frames"]}
@@ -158,6 +158,7 @@ def inspect_frames(root: Path, frames: list[dict]) -> None:
             lines = red_lines(image)
             # Window title's red traffic-light button is too narrow to count.
             if len(lines) != len(references): raise ValueError(f"Unexpected red-text line count: {row['file']}")
+            row["orientationReferenceSHA256"] = {ref:digest(regular_child(root, ref)) for ref in references}
             row["orientation"] = [upright_match(line, Image.open(regular_child(root, ref))) for line, ref in zip(lines, references)]
             if not all(result["passed"] for result in row["orientation"]): raise ValueError(f"Text orientation not proved: {row['file']}")
         row["sha256"] = digest(path)
@@ -260,6 +261,96 @@ def native_identity(bundle: Path, executable_name: str) -> dict:
 def require_native_identity(bundle: Path, executable_name: str, expected: dict) -> None:
     if native_identity(bundle, executable_name) != expected:
         raise ValueError('Executed native app/Core identity changed')
+
+
+def capture_digest(manifest: dict) -> str:
+    immutable = {key:value for key,value in manifest.items() if key not in {"status", "review", "captureSHA256"}}
+    return hashlib.sha256(json.dumps(immutable, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def validate_evidence(root: Path, source_root: Path, *, require_review: bool) -> dict:
+    manifest = json.loads(regular_child(root, "native-scenes.json").read_text())
+    if manifest.get("reviewProtocol") != 2 or manifest.get("status") not in {"pending_review", "passed"}:
+        raise ValueError("Native evidence is not a resumable capture")
+    if manifest.get("captureSHA256") != capture_digest(manifest):
+        raise ValueError("Native capture manifest changed")
+    validator = load_module("photosync_offline_source", source_root / "scripts/validate.py")
+    if manifest.get("sourceManifestSHA256") != validator.build_source_manifest(source_root).digest:
+        raise ValueError("Native capture source changed")
+    matrix_path = source_root / "Tests/UIReview/native-scenarios.json"
+    matrix = json.loads(matrix_path.read_text())
+    if manifest.get("scope") not in {"native", "smoke", "settings-only"}:
+        raise ValueError("Unknown native capture scope")
+    if manifest["scope"] == "smoke":
+        matrix = {**matrix, "scenarios":[{"id":"U01", "steps":["taskVisualUnknown", "tasksMixed"]}],
+                  "appearances":["light"], "requiredMenuFrames":["U01/tasksMixed"]}
+        matrix_path = regular_child(root, "smoke-matrix.json")
+        if json.loads(matrix_path.read_text()) != matrix: raise ValueError("Smoke matrix changed")
+    if manifest.get("scenarioManifestSHA256") != digest(matrix_path):
+        raise ValueError("Native scenario identity changed")
+    executable = manifest.get("appExecutable")
+    if manifest.get("engine") != "xcuitest" or not isinstance(executable, str) or Path(executable).name != executable:
+        raise ValueError("Native evidence lacks its isolated app")
+    bundle = root / "PhotosYNC Native Review.app"
+    if bundle.is_symlink(): raise ValueError("Native app must not be a symlink")
+    require_native_identity(bundle, executable,
+        {key:manifest.get(key) for key in ("binarySHA256", "coreFrameworkSHA256")})
+    log = regular_child(root, "xctest.log")
+    if manifest.get("uiTestLogSHA256") != digest(log): raise ValueError("Native test log changed")
+    validate_xcuitest_log(log.read_text())
+    owner = json.loads(regular_child(root, "native-owner.json").read_text())
+    if owner.get("runID") != manifest.get("runID") or owner.get("active") is not False:
+        raise ValueError("Native QA has not released the foreground")
+    frames = manifest["frames"]
+    validate_matrix(frames, matrix, settings_only=manifest["scope"] == "settings-only")
+    for frame in frames:
+        if frame.get("sha256") != digest(regular_child(root, frame["file"])):
+            raise ValueError("Native capture pixels changed")
+        references = frame.get("orientationReferences", [])
+        if {ref:digest(regular_child(root, ref)) for ref in references} != frame.get("orientationReferenceSHA256", {}):
+            raise ValueError("Native orientation reference changed")
+    # Re-run strict automatic copy, dimensions and orientation checks without
+    # changing the sealed manifest or trusting an old pass flag.
+    inspect_frames(root, [dict(frame) for frame in frames])
+    if require_review:
+        if manifest["status"] != "passed": raise ValueError("Native review is still pending")
+        receipt_path = regular_child(root, "ui-review.json")
+        if manifest.get("review", {}).get("sha256") != digest(receipt_path): raise ValueError("Native review receipt changed")
+        receipt = json.loads(receipt_path.read_text())
+        reviewed_at = receipt.get("reviewedAt")
+        if not isinstance(reviewed_at, (int, float)) or not math.isfinite(reviewed_at) or reviewed_at < manifest["reviewStartedAt"]:
+            raise ValueError("Native review timestamp is invalid")
+        validate_review(manifest, receipt, root)
+    return manifest
+
+
+def import_evidence(source: Path, destination: Path, source_root: Path) -> dict:
+    source_path, destination_path = source.resolve(), destination.resolve()
+    if source_path == destination_path or source_path in destination_path.parents or destination_path in source_path.parents:
+        raise ValueError("Native evidence paths overlap")
+    if source.is_symlink() or not source.is_dir() or destination.exists() or destination.is_symlink():
+        raise ValueError("Use a regular reviewed directory and a new destination")
+    manifest = validate_evidence(source, source_root, require_review=True)
+    if manifest["scope"] != "native": raise ValueError("Release requires the complete native matrix")
+    shutil.copytree(source, destination, symlinks=True)
+    copied = validate_evidence(destination, source_root, require_review=True)
+    if copied != manifest: raise ValueError("Native evidence changed during import")
+    return copied
+
+
+def finalize_review(manifest_path: Path, decisions_path: Path, source_root: Path) -> None:
+    root = manifest_path.parent
+    if manifest_path != regular_child(root, "native-scenes.json") or decisions_path.is_symlink():
+        raise ValueError("Review must use regular evidence files")
+    manifest = validate_evidence(root, source_root, require_review=False)
+    decisions = json.loads(decisions_path.read_text())
+    validate_review(manifest, decisions, root)
+    decisions["reviewedAt"] = time.time()
+    write(root / "ui-review.json", decisions)
+    manifest["status"] = "passed"
+    manifest["review"] = {"file":"ui-review.json", "sha256":digest(root / "ui-review.json")}
+    write(manifest_path, manifest)
+    validate_evidence(root, source_root, require_review=True)
 
 
 def stop_owned_apps(executables: set[Path]) -> None:
@@ -369,8 +460,9 @@ def capture(args) -> None:
         manifest = {'runID':run_id, 'sourceManifestSHA256':source, **executed_identity,
                     'scenarioManifestSHA256':digest(matrix_path), 'inputCoreFrameworkSHA256':input_core_hash,
                     'engine':'xcuitest', 'appExecutable':executable_name, 'uiTestLogSHA256':digest(output / 'xctest.log'),
-                    'status':'pending_review', 'scope':'smoke' if args.matrix == 'smoke' else observed['scope'], 'reviewStartedAt':time.time(),
-                    'reviewDeadline':time.time() + min(180, max(0, deadline - time.monotonic())), 'frames':frames}
+                    'reviewProtocol':2, 'status':'pending_review', 'scope':'smoke' if args.matrix == 'smoke' else observed['scope'], 'reviewStartedAt':time.time(),
+                    'frames':frames}
+        manifest['captureSHA256'] = capture_digest(manifest)
         write(output / 'native-scenes.json', manifest)
         decisions = {key:manifest[key] for key in IDENTITY_FIELDS}
         decisions['frames'] = [{'file':row['file'], 'sha256':row['sha256'], 'reviewer':'', 'verdict':'pending', 'comment':''} for row in frames]
@@ -380,17 +472,8 @@ def capture(args) -> None:
             page += f'<figure><figcaption>{html.escape(row["step"] + " / " + row["appearance"] + " / " + row["windowKind"])}</figcaption><img src="{html.escape(row["file"])}"></figure>'
         (output / 'index.html').write_text(page)
         print(f"NATIVE_REVIEW_PENDING {output / 'native-scenes.json'}", flush=True)
-        print(f"Review actual pixels in {output / 'index.html'}, then submit review-decisions.json using --record-review and --manifest.", flush=True)
-        while time.monotonic() < deadline and time.time() <= manifest['reviewDeadline']:
-            receipt = output / 'ui-review.json'
-            if receipt.is_file():
-                validate_review(manifest, json.loads(receipt.read_text()), output)
-                manifest['status'] = 'passed'; manifest['review'] = {'file':'ui-review.json', 'sha256':digest(receipt)}
-                write(output / 'native-scenes.json', manifest)
-                print('Native scene review passed' + (' (focused settings only)' if args.settings_only else ''), flush=True)
-                return
-            time.sleep(0.2)
-        raise TimeoutError('Native review missing within 180 seconds')
+        print(f"Review actual pixels in {output / 'index.html'}, then finalize offline using --record-review and --manifest.", flush=True)
+        print('Foreground released; capture remains pending until offline review passes.', flush=True)
     finally:
         owner['active'] = False
         write(output / 'native-owner.json', owner)
@@ -413,10 +496,8 @@ def main() -> int:
     try:
         if args.record_review:
             if not args.manifest: raise ValueError("--manifest is required")
-            manifest, decisions = json.loads(args.manifest.read_text()), json.loads(args.record_review.read_text())
-            validate_review(manifest, decisions, args.manifest.parent)
-            decisions["reviewedAt"] = time.time()
-            write(args.manifest.parent / "ui-review.json", decisions)
+            finalize_review(args.manifest, args.record_review, Path(__file__).resolve().parents[2])
+            print("Native offline review passed", flush=True)
         else:
             if not args.derived_data: raise ValueError("--derived-data is required")
             capture(args)
