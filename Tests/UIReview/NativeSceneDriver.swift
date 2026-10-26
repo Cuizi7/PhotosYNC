@@ -394,6 +394,10 @@ private final class NativeSceneDriver {
         let started = ContinuousClock.now
         var popup: NSWindow?
         var popupImage: CGImage?
+        var popupText: [String]?
+        let normalize: (String) -> String = { value in
+            value.filter { !$0.isWhitespace && !",，。.:：()（）‘’“”".contains($0) }.lowercased()
+        }
         var samples = [[String: Any]]()
         while started.duration(to: .now) < .seconds(2) {
             if let candidate = NSApp.windows.first(where: { $0.isVisible && !prior.contains($0.windowNumber) }),
@@ -406,13 +410,17 @@ private final class NativeSceneDriver {
                 if candidate.frame.width > 200, candidate.frame.height > 40,
                    CGFloat(image.width) >= candidate.frame.width * candidate.backingScaleFactor - 4,
                    CGFloat(image.height) >= candidate.frame.height * candidate.backingScaleFactor - 4 {
-                    // Geometry can settle before the fade-in exposes readable
-                    // text. Keep the same observed pixels for final validation.
+                    // A nonempty OCR result can still misread the fading text.
+                    // Require the same full copy as the downstream validator,
+                    // and retain both the observed pixels and their OCR result.
                     let request = VNRecognizeTextRequest()
                     request.recognitionLevel = .accurate; request.recognitionLanguages = ["zh-Hans", "en-US"]
                     try VNImageRequestHandler(cgImage: image).perform([request])
-                    if request.results?.contains(where: { !($0.topCandidates(1).first?.string ?? "").isEmpty }) == true {
-                        popup = candidate; popupImage = image; break
+                    let text = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
+                    let actual = normalize(text.joined())
+                    samples[samples.count - 1]["text"] = text
+                    if !text.isEmpty, expected.allSatisfy({ actual.contains(normalize($0)) }) {
+                        popup = candidate; popupImage = image; popupText = text; break
                     }
                 }
             }
@@ -425,10 +433,10 @@ private final class NativeSceneDriver {
                 "samples":samples,
                 "screens":NSScreen.screens.map { ["frame":NSStringFromRect($0.frame), "scale":$0.backingScaleFactor] },
                 "windows":NSApp.windows.map { ["number":$0.windowNumber, "visible":$0.isVisible, "frame":NSStringFromRect($0.frame)] }], "hover-diagnostic.json")
-            throw NativeSceneError.invalid("Hover did not open a native popover within two seconds")
+            throw NativeSceneError.invalid("Hover did not produce a readable native popover with the expected copy within two seconds")
         }
         try capture(popup, id: id, appearance: appearance, kind: "Popover", errors: [], expected: expected,
-            actions: ["target-window-hover"], observedImage: popupImage)
+            actions: ["target-window-hover"], observedImage: popupImage, observedText: popupText)
         frames[frames.count - 1]["hoverOpened"] = true
         frames[frames.count - 1]["hoverObservationWait"] = String(describing: started.duration(to: .now))
         frames[frames.count - 1]["hoverWindowSamples"] = samples
@@ -463,15 +471,19 @@ private final class NativeSceneDriver {
         try await settle()
         guard !menu.isVisible else { throw NativeSceneError.invalid("Native status-item toggle did not dismiss the menu") }
     }
-    private func capture(_ window: NSWindow, id: String, appearance: String, kind: String, errors: [String], expected: [String], actions: [String], observedImage: CGImage? = nil) throws {
+    private func capture(_ window: NSWindow, id: String, appearance: String, kind: String, errors: [String], expected: [String], actions: [String], observedImage: CGImage? = nil, observedText: [String]? = nil) throws {
         window.displayIfNeeded()
         guard let image = observedImage ?? CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(window.windowNumber), [.boundsIgnoreFraming, .bestResolution]),
               let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { throw NativeSceneError.invalid("Own-window compositor capture unavailable") }
         let name = id.replacingOccurrences(of: "/", with: "-") + "-" + appearance + ".png"
         try png.write(to: output.appendingPathComponent(name))
-        let request = VNRecognizeTextRequest(); request.recognitionLevel = .accurate; request.recognitionLanguages = ["zh-Hans", "en-US"]
-        try VNImageRequestHandler(cgImage: image).perform([request])
-        let text = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
+        let text: [String]
+        if let observedText { text = observedText }
+        else {
+            let request = VNRecognizeTextRequest(); request.recognitionLevel = .accurate; request.recognitionLanguages = ["zh-Hans", "en-US"]
+            try VNImageRequestHandler(cgImage: image).perform([request])
+            text = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
+        }
         guard !text.isEmpty else { throw NativeSceneError.invalid("Empty/black window capture") }
         let bars = nodes(window.contentView!).filter { $0.accessibilityIdentifier()?.hasPrefix("task-progress-") == true }
             .map { ["id":$0.accessibilityIdentifier()!, "width":$0.accessibilityFrame().width, "height":$0.accessibilityFrame().height] as [String: Any] }

@@ -80,6 +80,18 @@ class NativeSceneRunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'hover'):
                 self.gate.validate_matrix([bad], matrix)
 
+    def test_nonempty_ocr_with_a_wrong_chinese_character_still_fails_copy(self):
+        image = Image.new("RGB", (100, 50), "white")
+        ImageDraw.Draw(image).rectangle((10, 10, 90, 40), fill="black")
+        image.save(self.root / "hover.png")
+        row = {"file":"hover.png", "text":["找到另一半后自动补产。"],
+               "expectedText":["找到另一半后自动补齐。"]}
+        with self.assertRaisesRegex(ValueError, "Native copy mismatch"):
+            self.gate.inspect_frames(self.root, [row])
+        row["text"] = ["找到另一半后自动补齐。"]
+        self.gate.inspect_frames(self.root, [row])
+        self.assertIn("sha256", row)
+
     def test_xcuitest_configuration_binds_only_the_qa_app_and_owned_run(self):
         template = {"PhotoSyncNativeSceneUITests":{"IsUITestBundle":True,"TestHostPath":"__TESTROOT__/Debug/Runner.app","EnvironmentVariables":{}}}
         result = self.gate.configure_xctestrun(template, products=self.root / "products", output=self.root,
