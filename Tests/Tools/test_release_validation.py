@@ -130,7 +130,7 @@ class ReleaseFixture:
             '''))
 
     def release_path(self) -> Path:
-        return self.root / "outputs" / "releases" / "0.3.0-beta10"
+        return self.root / "outputs" / "releases" / "0.3.0-beta11"
 
     def _write_repository(self) -> None:
         for relative in ("scripts", "Tests/Tools", "Tests/Support", "PhotoSync.xcodeproj"):
@@ -501,10 +501,10 @@ class ReleaseValidationTests(unittest.TestCase):
         self.assertTrue((release / "validation" / "validation-report.md").is_file())
         self.assertEqual((release / "CHANGELOG.md").read_text(), "fixture changelog\n")
         self.assertEqual((release / "RELEASE-NOTES.md").read_text(), "fixture changelog\n")
-        self.assertTrue((release / "PhotosYNC-0.3.0-beta10.dmg").is_file())
+        self.assertTrue((release / "PhotosYNC-0.3.0-beta11.dmg").is_file())
         provenance = (release / "PhotosYNC.provenance").read_text().splitlines()
-        self.assertIn("release=0.3.0-beta10", provenance)
-        self.assertIn("build_number=27", provenance)
+        self.assertIn("release=0.3.0-beta11", provenance)
+        self.assertIn("build_number=28", provenance)
         self.assertIn("signing=ad-hoc; notarized=no", provenance)
         self.assertIn("validation_scale_profile=release", provenance)
         self.assertIn("validation_scale_required_samples=200000-history-100000", provenance)
@@ -632,7 +632,7 @@ class ReleaseValidationTests(unittest.TestCase):
                         release.parent.mkdir(parents=True, exist_ok=True)
                         release.symlink_to(fixture.root / "missing-release-target")
                     else:
-                        lock = release.parent / ".0.3.0-beta10.lock"
+                        lock = release.parent / ".0.3.0-beta11.lock"
                         lock.mkdir(parents=True)
                     result = fixture.run_packager()
                     self.assertNotEqual(result.returncode, 0)
@@ -657,8 +657,8 @@ class ReleaseValidationTests(unittest.TestCase):
 
     def assert_no_transient_release_paths(self, fixture: ReleaseFixture) -> None:
         release_root = fixture.release_path().parent
-        self.assertFalse((release_root / ".0.3.0-beta10.lock").exists())
-        self.assertEqual(list(release_root.glob(".0.3.0-beta10.staging.*")), [])
+        self.assertFalse((release_root / ".0.3.0-beta11.lock").exists())
+        self.assertEqual(list(release_root.glob(".0.3.0-beta11.staging.*")), [])
 
 
 _FAKE_XCODEBUILD = """#!/bin/sh
@@ -703,8 +703,8 @@ case " $* " in
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleExecutable</key><string>PhotosYNC</string>
 <key>CFBundleShortVersionString</key><string>0.3.0</string>
-<key>CFBundleVersion</key><string>27</string>
-<key>PhotoSyncReleaseChannel</key><string>beta10</string>
+<key>CFBundleVersion</key><string>28</string>
+<key>PhotoSyncReleaseChannel</key><string>beta11</string>
 </dict></plist>
 PLIST
       printf '#!/bin/sh\\nexit 0\\n' > "$app/Contents/MacOS/PhotosYNC"

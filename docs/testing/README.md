@@ -66,6 +66,8 @@ PATH="$PWD/work/test-environment/venv/bin:$PATH" \
 
 脚本从干净已提交源码归档，在归档内完整验收后正常构建 Universal Release，核对版本/channel/build、App/Core 双架构、模型、图标、逐层签名、DMG、provenance 和 SHA256。已有目录/锁不覆盖，失败不留成功包；不安装或启动生产 App。包内发行说明来自根 [CHANGELOG](../../CHANGELOG.md)。
 
+升级版本时同步项目 build、Info.plist channel、打包脚本断言，以及 `Tests/Tools/test_release_validation.py` 的假 App 和产物预期；先跑打包契约测试，再运行完整打包。
+
 当前产物是 ad-hoc 签名，不等于 Developer ID、公证或 Gatekeeper 验收。新版本升级前退出 App、备份完整 Application Support/PhotoSync（含 WAL/SHM）；不支持直接降级，不用旧库覆盖新成功历史。
 
 ## 系统证据与缺口

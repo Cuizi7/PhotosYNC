@@ -197,7 +197,7 @@ continuation_result_hash=$(shasum -a 256 "$release_dir/validation/continuation-r
 {
   print "release=$release_name"
   print "source_commit=$source_commit"
-  print 'build_number=27'
+  print "build_number=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app_path/Contents/Info.plist")"
   print 'signing=ad-hoc; notarized=no'
   print 'architectures=arm64 x86_64'
   print 'minimum_macos=13.0'
