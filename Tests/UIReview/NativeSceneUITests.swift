@@ -30,7 +30,9 @@ final class NativeSceneUITests: XCTestCase {
         var handledRestarts = Set<String>()
         var restarts = 0
         let expectedRestarts = Int(environment["PHOTOSYNC_NATIVE_EXPECTED_RESTARTS"] ?? "0") ?? 0
-        let deadline = Date().addingTimeInterval(240)
+        let captureSeconds = try XCTUnwrap(Double(try XCTUnwrap(environment["PHOTOSYNC_NATIVE_CAPTURE_SECONDS"])))
+        XCTAssertGreaterThan(captureSeconds, 0); XCTAssertLessThanOrEqual(captureSeconds, 300)
+        let deadline = Date().addingTimeInterval(captureSeconds)
         while Date() < deadline {
             let requestPath = output.appendingPathComponent("native-input-request.json")
             if let request = try? read(requestPath), let id = request["id"] as? String, !handled.contains(id) {
@@ -65,7 +67,7 @@ final class NativeSceneUITests: XCTestCase {
             }
             try await Task.sleep(for: .milliseconds(100))
         }
-        XCTFail("Native scene handshake exceeded 240 seconds")
+        XCTFail("Native scene handshake exceeded \(captureSeconds) seconds")
     }
 
     private func perform(_ request: [String: Any], app: XCUIApplication, bundleID: String, bundlePath: String) throws {
@@ -94,9 +96,11 @@ final class NativeSceneUITests: XCTestCase {
                 throw DriverFailure.invalid("Unique own-app control was not found: \(target)")
             }
             guard elements.firstMatch.isHittable else { throw DriverFailure.invalid("QA control is occluded or not hittable") }
+            if kind == "move" { print("OWN_QA_HOVER target=\(target) frame=\(elements.firstMatch.frame) pointerBefore=\(NSEvent.mouseLocation)") }
             if kind == "move" { elements.firstMatch.hover() }
             else if request["count"] as? Int == 2 { elements.firstMatch.doubleClick() }
             else { elements.firstMatch.click() }
+            if kind == "move" { print("OWN_QA_HOVER pointerAfter=\(NSEvent.mouseLocation)") }
             return
         }
         if windowID > UInt32.max {

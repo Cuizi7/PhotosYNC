@@ -125,7 +125,7 @@
     "Tests/Fixtures/SchemaHistory/v12.sql": "b6e7467007ffd392b0d22101280dcca64508719d4656351ebf42a644fa62254c",
     "Tests/Fixtures/SchemaHistory/v13.sql": "35cd1e362b3a04d6660b4df17ac1e76ccebfc45b26b65f6c5880e1a956b7b309",
     "Tests/Support/RuntimeScenarios.json": "3213c84d099ecda405428b1fedcaae8a940443f396634109c6f5aa6dbfddf7cb",
-    "Tests/UIReview/native-scenarios.json": "5e95b7f674f1354a0b8fc17d3776b4275e0222f3389fea912a68858ad7a09b63"
+    "Tests/UIReview/native-scenarios.json": "29af2fd81bfc9d9f753edc8a664a13d5e46e5992093088b7199f553def9f1ded"
   },
   "pillow": "12.3.0",
   "pythonMinimum": [

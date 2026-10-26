@@ -30,6 +30,8 @@ import uuid
 from PIL import Image, ImageChops, ImageStat
 
 IDENTITY_FIELDS = ("runID", "sourceManifestSHA256", "binarySHA256", "scenarioManifestSHA256")
+CAPTURE_SECONDS = 300
+CAPTURE_DRIVER_SECONDS = 330
 
 
 def digest(path: Path) -> str:
@@ -227,9 +229,10 @@ def configure_xctestrun(template: dict, *, products: Path, output: Path, app: Pa
         PHOTOSYNC_NATIVE_OUTPUT=str(output), PHOTOSYNC_NATIVE_MATRIX=str(matrix),
         PHOTOSYNC_NATIVE_APP_ID=bundle_id, PHOTOSYNC_NATIVE_APP_PATH=str(app),
         PHOTOSYNC_NATIVE_REPLY_URL=reply_url, PHOTOSYNC_NATIVE_REPLY_TOKEN=reply_token,
+        PHOTOSYNC_NATIVE_CAPTURE_SECONDS=str(CAPTURE_SECONDS),
         PHOTOSYNC_NATIVE_SETTINGS_ONLY='1' if settings_only else '0')
     target['TestTimeoutsEnabled'] = True
-    target['DefaultTestExecutionTimeAllowance'] = 240
+    target['DefaultTestExecutionTimeAllowance'] = CAPTURE_SECONDS
     return result
 
 
@@ -340,12 +343,12 @@ def capture(args) -> None:
             if host_info['CFBundleIdentifier'] != bundle_id + '.uitests.xctrunner': raise ValueError('UI runner identity mismatch')
             executables.add(host / 'Contents/MacOS' / host_info['CFBundleExecutable'])
             runfile = output / 'native.xctestrun'; runfile.write_bytes(plistlib.dumps(configuration))
-            owner['expiresAt'] = time.time() + min(270, max(0, deadline - time.monotonic()))
+            owner['expiresAt'] = time.time() + min(CAPTURE_DRIVER_SECONDS, max(0, deadline - time.monotonic()))
             write(output / 'native-owner.json', owner)
             run(['xcodebuild', 'test-without-building', '-xctestrun', str(runfile), '-destination', 'platform=macOS',
-                 '-parallel-testing-enabled', 'NO', '-test-timeouts-enabled', 'YES', '-default-test-execution-time-allowance', '240',
-                 '-maximum-test-execution-time-allowance', '240', '-only-testing:PhotoSyncNativeSceneUITests/NativeSceneUITests/testNativeScenes',
-                 '-resultBundlePath', str(output / 'native.xcresult')], 'xctest.log', 280)
+                 '-parallel-testing-enabled', 'NO', '-test-timeouts-enabled', 'YES', '-default-test-execution-time-allowance', str(CAPTURE_SECONDS),
+                 '-maximum-test-execution-time-allowance', str(CAPTURE_SECONDS), '-only-testing:PhotoSyncNativeSceneUITests/NativeSceneUITests/testNativeScenes',
+                 '-resultBundlePath', str(output / 'native.xcresult')], 'xctest.log', CAPTURE_DRIVER_SECONDS)
         validate_xcuitest_log((output / 'xctest.log').read_text(errors='replace'))
         observed = json.loads((output / 'native-captures.json').read_text())
         if observed.get('status') != 'captured': raise ValueError('Native scene failed: ' + observed.get('reason', 'unknown'))

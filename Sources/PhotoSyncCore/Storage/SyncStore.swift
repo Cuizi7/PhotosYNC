@@ -2575,11 +2575,78 @@ public final class SyncStore: @unchecked Sendable {
             return true
         }
     }
+    func beginLivePhotoReverification(expected: LivePhotoOperation) async throws -> Bool {
+        try await perform { try self.transaction {
+            guard var op = try self.livePhotoOperationSync(expected.id), op == expected, op.stage == .readyToRetire,
+                  op.targetID != nil, op.reusedTarget || op.creationEvidence == .confirmed,
+                  !op.holdsUnknownMutation, op.retirementEvidence != .confirmed,
+                  try self.one("SELECT 1 FROM live_photo_group WHERE id=? AND deleted=0", [.text(op.groupID.uuidString)]) != nil,
+                  try self.one("SELECT 1 FROM live_photo_operation WHERE holds_unknown=1 LIMIT 1", []) == nil else { return false }
+            op.stage = .verifying; op.retirementReverification = true
+            op.error = nil; op.nextRetryAt = nil; op.deferralReason = nil
+            try self.writeLivePhotoOperation(op)
+            return true
+        } }
+    }
+
+    func confirmedRetiredLivePhotoInputs(expected: LivePhotoOperation) async throws -> Set<String> {
+        try await perform {
+            guard try self.livePhotoOperationSync(expected.id) == expected else { throw LivePhotoReadDeferred.resourceChanged }
+            return try self.confirmedRetiredLivePhotoInputsSync(expected)
+        }
+    }
+    private func confirmedRetiredLivePhotoInputsSync(_ op: LivePhotoOperation) throws -> Set<String> {
+        let owners = try livePhotoRetirementOwners(groupID: op.groupID).filter { $0.retirementEvidence == .confirmed }
+        let ids = Set(([op.photo, op.motion] + (op.equivalentResources ?? [])).compactMap(\.assetID))
+            .subtracting(op.oldAssetIDs).subtracting([op.targetID].compactMap { $0 })
+        return Set(ids.filter { id in owners.contains { retirementCovers(assetID: id, in: op, by: $0) } })
+    }
+
     func recordLivePhotoVerification(operationID: UUID, verification: LivePhotoVerification,
                                      inventoryEvidence: LivePhotoVerificationEvidence? = nil,
-                                     expectedInventoryGeneration: Int64? = nil) async throws {
+                                     expectedInventoryGeneration: Int64? = nil,
+                                     expectedOperation: LivePhotoOperation? = nil,
+                                     retirementRefresh: LivePhotoRetirementRefresh? = nil,
+                                     verificationValidities: [LivePhotoResourceValidity] = []) async throws {
         try await perform { try self.transaction {
             guard var op = try self.livePhotoOperationSync(operationID), [.created, .verifying].contains(op.stage), op.targetID == verification.assetID else { throw SyncStoreError.invalidTransition("Live Photo verification has no target") }
+            if let expectedOperation {
+                guard op == expectedOperation, !op.holdsUnknownMutation,
+                      try self.one("SELECT 1 FROM live_photo_group WHERE id=? AND deleted=0", [.text(op.groupID.uuidString)]) != nil,
+                      try self.one("SELECT 1 FROM live_photo_operation WHERE holds_unknown=1 LIMIT 1", []) == nil else { throw LivePhotoReadDeferred.resourceChanged }
+            }
+            try verificationValidities.forEach { try $0.requireCurrent() }
+            if let retirementRefresh {
+                guard op.retirementReverification == true, expectedOperation != nil,
+                      retirementRefresh.retiredAssets == (try self.confirmedRetiredLivePhotoInputsSync(op)) else { throw LivePhotoReadDeferred.resourceChanged }
+                try retirementRefresh.validities.forEach { try $0.requireCurrent() }
+                for descriptor in retirementRefresh.descriptors {
+                    guard descriptor.context == op.context,
+                          let generation = retirementRefresh.generations[descriptor.assetID],
+                          let row = try self.one("SELECT revision,review_generation FROM live_photo_inventory_item WHERE context_id=? AND asset_id=? AND status!='deleted'", [.text(op.context.id.uuidString), .text(descriptor.assetID)]),
+                          try self.text(row[0]) == descriptor.revision, try self.int64(row[1]) == generation else { throw LivePhotoReadDeferred.resourceChanged }
+                    if verification.passed, descriptor.assetID != op.targetID {
+                        let observations = retirementRefresh.observations.filter { $0.resource.assetID == descriptor.assetID }
+                        guard Set(observations.map(\.resource)) == Set(descriptor.resources),
+                              observations.allSatisfy({ $0.identity?.contentIdentifier == op.contentIdentifier }) else { throw SyncStoreError.invalidTransition("Incomplete component revalidation proof") }
+                        try self.recordLivePhotoInventoryResultSync(context: op.context, assetID: descriptor.assetID, revision: descriptor.revision,
+                            observations: observations, retryPolicy: .requiresAttention, expectedGeneration: generation, allowChecked: true,
+                            observationsAreCurrent: { try retirementRefresh.validities.forEach { try $0.requireCurrent() }; return true })
+                    }
+                }
+                for id in op.sourceFileIDs {
+                    guard let stamp = op.sourceStamps?[id.uuidString],
+                          let row = try self.one("SELECT size,modified_ns FROM file_record WHERE id=? AND live_photo_operation_id=?", [.text(id.uuidString), .text(op.id.uuidString)]),
+                          try self.int64(row[0]) == stamp.size, try self.int64(row[1]) == stamp.modifiedNanoseconds else { throw LivePhotoReadDeferred.resourceChanged }
+                }
+            }
+            if op.retirementReverification == true, verification.passed {
+                guard let retirementRefresh, retirementRefresh.preservesContent,
+                      Set(retirementRefresh.oldSnapshots.keys) == Set(op.oldAssetIDs) else { throw SyncStoreError.invalidTransition("Missing retirement revalidation proof") }
+                op.photo = retirementRefresh.photo; op.motion = retirementRefresh.motion
+                op.equivalentResources = retirementRefresh.equivalentResources; op.oldSnapshots = retirementRefresh.oldSnapshots
+                op.retirementReverification = nil; op.deferralReason = nil
+            }
             if let expectedInventoryGeneration {
                 guard let row = try self.one("SELECT revision,review_generation FROM live_photo_inventory_item WHERE context_id=? AND asset_id=? AND status!='deleted'",
                     [.text(op.context.id.uuidString), .text(verification.assetID)]),
@@ -2604,8 +2671,16 @@ public final class SyncStore: @unchecked Sendable {
             }
             op.verification = verification; op.stage = verification.passed ? .readyToRetire : .verifying
             op.error = verification.passed ? nil : "完整资源尚待核实"; op.nextRetryAt = verification.passed ? nil : Date().addingTimeInterval(60)
+            if !verification.passed, op.retirementReverification == true {
+                op.error = "Live Photo 已保留，当前原件或内容不满足清理条件"
+                op.deferralReason = .protectedInformation; op.retirementPolicyVersion = LivePhotoRetirementPolicy.version
+                op.nextRetryAt = .distantFuture
+            }
             try self.writeLivePhotoOperation(op)
-            if verification.passed { try self.settleSupersededLivePhotoAttempts(verified: op) }
+            if verification.passed {
+                if retirementRefresh != nil { try self.markLivePhotoMembersHandled(op, target: verification.assetID) }
+                try self.settleSupersededLivePhotoAttempts(verified: op)
+            }
         } }
     }
 

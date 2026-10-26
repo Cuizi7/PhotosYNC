@@ -8,6 +8,7 @@ enum UIReviewScenario: String, CaseIterable {
     case mixedIssues, longIssues, recoveryPending, analysisPaused, analysisZero
     case taskVisualUnknown, taskLiveKnown, tasksMixed, tasksKnown, tasksWaiting, tasksPaused, tasksAttention, taskCompletion
     case taskLiveAttention, taskLiveAttentionWaiting, taskLiveAttentionPaused, tasksLiveAttention
+    case taskOfflineCompletion, taskOfflineWaiting, taskInventoryWithCompletion
 }
 
 @MainActor
@@ -38,6 +39,18 @@ func makeUIReviewModel(scenario: UIReviewScenario, root: URL) throws -> AppModel
     state.snapshot.latestScan.newlyImported = 24
     state.nextScan = date.addingTimeInterval(1_800)
     switch scenario {
+    case .taskOfflineCompletion, .taskOfflineWaiting, .taskInventoryWithCompletion:
+        state.snapshot.summary = .init(); state.nextScan = nil
+        let unfinished = scenario == .taskInventoryWithCompletion
+        state.snapshot.livePhotoInventory = .init(phase: .completed, inventoried: 100, identified: unfinished ? 80 : 100, pending: unfinished ? 20 : 0)
+        state.snapshot.livePhotoWork.awaitingRetirement = 1
+        state.snapshot.livePhotoActivities = [scenario == .taskOfflineWaiting ? .waiting(nextRetryAt: nil) : .working(.completion)]
+        if let first, !unfinished {
+            state.snapshot.waitingSources[first] = .init(summary: "来源目录不可用，等待恢复", detail: "合成离线来源", kind: .sourceAvailability)
+            state.snapshot.sourceIssueDetails[first] = [.init(id: "root", kind: .sourceAvailability,
+                path: state.sources[0].url.path, summary: "来源目录不可用，等待恢复", stage: "directory", detail: "合成离线来源")]
+            state.snapshot.sourceActivities[first] = .waiting
+        }
     case .taskLiveAttention, .taskLiveAttentionWaiting, .taskLiveAttentionPaused, .tasksLiveAttention:
         state.nextScan = nil; state.snapshot.summary = .init()
         state.snapshot.livePhotoInventory = .init(phase: .completed, inventoried: 16224, identified: 1021, unresolved: 15203,

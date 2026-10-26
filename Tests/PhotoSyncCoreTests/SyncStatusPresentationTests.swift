@@ -2,6 +2,38 @@ import XCTest
 @testable import PhotoSyncCore
 
 final class SyncStatusPresentationTests: XCTestCase {
+    func testUnavailableSourceReasonSurvivesLivePhotoAndScanWakeups() {
+        let source = UUID()
+        var s = EngineSnapshot(); s.summary = .init(); s.latestScan = .init(state: .completed)
+        s.waitingSources[source] = SourceIssue(summary: "来源目录不可用，等待恢复", detail: "synthetic", kind: .sourceAvailability)
+        s.livePhotoInventory = .init(phase: .completed, inventoried: 10, identified: 10)
+        s.livePhotoWork.awaitingRetirement = 1
+        for activity in [LivePhotoActivity.waiting(nextRetryAt: nil), .queued(.completion), .working(.completion), .waiting(nextRetryAt: nil)] {
+            s.livePhotoActivities = [activity]
+            for scanning in [false, true] {
+                s.sourceActivities[source] = scanning ? .scanning : .waiting
+                let p = SyncStatusPresentation(snapshot: s)
+                let status = p.globalStatus(enabledSourceIDs: [source], authorized: true, hasBlockingError: false)
+                XCTAssertEqual(p.statusReason(for: status, enabledSourceIDs: [source]), "来源目录暂不可用，连接恢复后自动继续")
+            }
+        }
+        s.waitingSources = [:]
+        XCTAssertNil(SyncStatusPresentation(snapshot: s).statusReason(for: .running, enabledSourceIDs: [source]), "Only actual source recovery clears the reason")
+    }
+
+    func testLivePhotoCountBelongsToInventoryNotCurrentWorker() throws {
+        var s = EngineSnapshot(); s.summary = .init(); s.livePhotoWork.awaitingRetirement = 1
+        for unfinished in [true, false] {
+            s.livePhotoInventory = .init(phase: .completed, inventoried: 10, identified: unfinished ? 8 : 10, pending: unfinished ? 2 : 0)
+            for activity in [LivePhotoActivity.queued(.identification), .working(.completion), .waiting(nextRetryAt: nil)] {
+                s.livePhotoActivities = [activity]
+                let row = try XCTUnwrap(SyncStatusPresentation(snapshot: s).progressRows.first)
+                XCTAssertEqual(row.countText, unfinished ? "8 / 10 项" : nil)
+                XCTAssertEqual(row.fraction, unfinished ? 0.8 : nil)
+            }
+        }
+    }
+
     func testIdleProducerDoesNotReopenTaskFromAnOlderProgressPublication() {
         for activity in [IndexActivity.idle, .maintaining] {
             var snapshot = EngineSnapshot()
@@ -446,7 +478,7 @@ final class SyncStatusPresentationTests: XCTestCase {
         XCTAssertEqual(rows[1].progressText, "已处理 2 项"); XCTAssertNil(rows[1].fraction)
         snapshot.livePhotoActivities = [.working(.completion)]
         rows = SyncStatusPresentation(snapshot: snapshot).progressRows
-        XCTAssertNil(rows[1].fraction); XCTAssertNil(rows[1].progressText)
+        XCTAssertNil(rows[1].fraction); XCTAssertEqual(rows[1].progressText, "已处理 2 项", "Completion work does not hide unfinished inventory progress")
         snapshot.indexProgress = .init(state: .preparing, totalsKnown: false, totalAssets: 0, readyAssets: 7, totalRepresentations: 0, readyRepresentations: 0, excludedAssets: 0, issue: nil)
         XCTAssertEqual(SyncStatusPresentation(snapshot: snapshot).progressRows[0].progressText, "已分析 7 张")
         snapshot.isPaused = true; XCTAssertEqual(SyncStatusPresentation(snapshot: snapshot).progressRows.count, 2)

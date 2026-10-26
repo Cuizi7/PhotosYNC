@@ -172,6 +172,8 @@ public struct LivePhotoOperation: Codable, Equatable, Sendable {
     public var deferralReason: LivePhotoDeferralReason?
     /// Missing in legacy payloads whose metadata protection can now be reevaluated once.
     public var retirementPolicyVersion: Int?
+    /// A changed descriptor requires new proof for this fixed target and original cleanup set.
+    public var retirementReverification: Bool?
     public var limitedResources: [LivePhotoResourceRef]?
     /// An unsubmitted attempt can finish because a later verified operation
     /// covers its exact resources. Its own submission evidence stays unchanged.
@@ -183,6 +185,20 @@ public struct LivePhotoOperation: Codable, Equatable, Sendable {
     }
     var holdsUnknownMutation: Bool { creationEvidence == .unknown || creationEvidence == .submitted || retirementEvidence == .unknown || retirementEvidence == .submitted }
     var releasesMembers: Bool { stage == .complete || (stage == .blocked && !holdsUnknownMutation && targetID == nil) }
+}
+
+/// Ephemeral evidence; only an atomic verification commit may publish these refreshed refs.
+struct LivePhotoRetirementRefresh: Sendable {
+    var preservesContent = false
+    var retiredAssets: Set<String> = []
+    var photo: LivePhotoResourceRef
+    var motion: LivePhotoResourceRef
+    var equivalentResources: [LivePhotoResourceRef]
+    var oldSnapshots: [String: LivePhotoPreservationSnapshot]
+    var descriptors: [LivePhotoAssetDescriptor]
+    var generations: [String: Int64]
+    var observations: [LivePhotoObservation]
+    var validities: [LivePhotoResourceValidity]
 }
 
 public enum LivePhotoInventoryRetryPolicy: Equatable, Sendable {

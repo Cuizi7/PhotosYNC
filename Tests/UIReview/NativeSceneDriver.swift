@@ -393,8 +393,9 @@ private final class NativeSceneDriver {
         // rather than substituting a press after one fixed 350 ms sample.
         let started = ContinuousClock.now
         var popup: NSWindow?
+        var popupImage: CGImage?
         var samples = [[String: Any]]()
-        for _ in 0..<40 {
+        while started.duration(to: .now) < .seconds(2) {
             if let candidate = NSApp.windows.first(where: { $0.isVisible && !prior.contains($0.windowNumber) }),
                let image = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(candidate.windowNumber), [.boundsIgnoreFraming, .bestResolution]) {
                 samples.append(["elapsed":String(describing:started.duration(to: .now)), "windowID":candidate.windowNumber,
@@ -405,18 +406,29 @@ private final class NativeSceneDriver {
                 if candidate.frame.width > 200, candidate.frame.height > 40,
                    CGFloat(image.width) >= candidate.frame.width * candidate.backingScaleFactor - 4,
                    CGFloat(image.height) >= candidate.frame.height * candidate.backingScaleFactor - 4 {
-                    popup = candidate; break
+                    // Geometry can settle before the fade-in exposes readable
+                    // text. Keep the same observed pixels for final validation.
+                    let request = VNRecognizeTextRequest()
+                    request.recognitionLevel = .accurate; request.recognitionLanguages = ["zh-Hans", "en-US"]
+                    try VNImageRequestHandler(cgImage: image).perform([request])
+                    if request.results?.contains(where: { !($0.topCandidates(1).first?.string ?? "").isEmpty }) == true {
+                        popup = candidate; popupImage = image; break
+                    }
                 }
             }
             try await Task.sleep(for: .milliseconds(50))
         }
         guard let popup else {
             try NativeSceneSession.write(["step":id, "appearance":appearance, "priorWindowIDs":Array(prior),
+                "appActive":NSApp.isActive, "keyWindow":window.isKeyWindow,
+                "targetFrame":NSStringFromRect(bounds), "pointer":NSStringFromPoint(NSEvent.mouseLocation),
+                "samples":samples,
+                "screens":NSScreen.screens.map { ["frame":NSStringFromRect($0.frame), "scale":$0.backingScaleFactor] },
                 "windows":NSApp.windows.map { ["number":$0.windowNumber, "visible":$0.isVisible, "frame":NSStringFromRect($0.frame)] }], "hover-diagnostic.json")
             throw NativeSceneError.invalid("Hover did not open a native popover within two seconds")
         }
         try capture(popup, id: id, appearance: appearance, kind: "Popover", errors: [], expected: expected,
-            actions: ["target-window-hover"])
+            actions: ["target-window-hover"], observedImage: popupImage)
         frames[frames.count - 1]["hoverOpened"] = true
         frames[frames.count - 1]["hoverObservationWait"] = String(describing: started.duration(to: .now))
         frames[frames.count - 1]["hoverWindowSamples"] = samples
@@ -451,9 +463,9 @@ private final class NativeSceneDriver {
         try await settle()
         guard !menu.isVisible else { throw NativeSceneError.invalid("Native status-item toggle did not dismiss the menu") }
     }
-    private func capture(_ window: NSWindow, id: String, appearance: String, kind: String, errors: [String], expected: [String], actions: [String]) throws {
+    private func capture(_ window: NSWindow, id: String, appearance: String, kind: String, errors: [String], expected: [String], actions: [String], observedImage: CGImage? = nil) throws {
         window.displayIfNeeded()
-        guard let image = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(window.windowNumber), [.boundsIgnoreFraming, .bestResolution]),
+        guard let image = observedImage ?? CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(window.windowNumber), [.boundsIgnoreFraming, .bestResolution]),
               let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { throw NativeSceneError.invalid("Own-window compositor capture unavailable") }
         let name = id.replacingOccurrences(of: "/", with: "-") + "-" + appearance + ".png"
         try png.write(to: output.appendingPathComponent(name))

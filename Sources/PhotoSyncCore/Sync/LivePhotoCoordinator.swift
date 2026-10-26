@@ -182,7 +182,7 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
         if active { return .working(.completion) }
         if !paused, !s.unknownMutation, admission == .available || admission == .busy {
             if (try? await hasAdmittedOperation(now: now ?? wallNow())) == true, !paused { return .queued(.completion) }
-            if discoveryPending, recovered, !paused { return .queued(.identification) }
+            // Discovery of already identified pairs is internal maintenance, not inventory work.
         }
         if s.requiresAttentionGroups > 0 { return .requiresAttention(s.issue ?? SourceIssue(summary: "部分 Live Photo 需要处理，请重新尝试或查看诊断。", detail: "Completion requires attention", kind: .file)) }
         if s.unknownMutation || s.activeGroups > 0 || s.awaitingVerification > 0 || s.awaitingRetirement > 0 || s.retryWaitingGroups > 0 { return .waiting(nextRetryAt: s.nextRetryAt) }
@@ -211,6 +211,14 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
         for op in candidates {
             // A deletion must still reach the terminal transition and release reservations.
             if deleted.contains(op.groupID) { admitted.append(op); continue }
+            if op.stage == .readyToRetire || op.retirementReverification == true {
+                var sourcesReady = true
+                let ids = Set(op.sourceFileIDs + [op.photo.sourceFileID, op.motion.sourceFileID].compactMap { $0 })
+                for id in ids {
+                    guard try await store.livePhotoSourceMayParticipate(id), let file = try await store.sourceFile(id: id), sourceAdmission(file.file) else { sourcesReady = false; break }
+                }
+                if !sourcesReady { continue }
+            }
             if op.stage == .planned {
                 guard inventoryReady, op.requiredTargetID != nil || !unresolvedTargets else { continue }
                 var sourcesReady = true
@@ -356,14 +364,26 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
             return true
         case .created, .verifying:
             guard let target = op.targetID, !paused else { return false }
+            let expectedTargetGeneration = op.retirementReverification == true ? try await store.livePhotoInventoryGeneration(context: op.context, assetID: target) : nil
             guard let before = try await photos.livePhotoAssets(assetIDs: [target], context: op.context).first else { throw PhotosRepresentationError.unavailable }
             guard !paused, try await photos.livePhotoLibraryContext() == op.context else { return false }
-            try await store.enqueueLivePhotoAssets(context: op.context, assets: [before])
+            try await store.enqueueLivePhotoAssets(context: op.context, assets: [before], expectedGenerations: expectedTargetGeneration.map { [target: $0] })
             let reviewGeneration = try await store.livePhotoInventoryGeneration(context: op.context, assetID: target)
             let evidence = try await photos.verifyLivePhotoWithEvidence(assetID: target, operation: op)
             let verification = evidence.verification
             guard !paused else { return false }
-            let preserved = verification.passed ? try await targetContainsInputs(op) : false
+            if op.retirementReverification == true, !verification.passed,
+               evidence.descriptor == nil || evidence.validities.isEmpty {
+                // An early native failure has no current raw-resource receipt.
+                // It cannot authorize a permanent content hold across classification.
+                throw PhotosRepresentationError.unavailable
+            }
+            let refresh = verification.passed && op.retirementReverification == true
+                ? try await refreshRetirementInputs(op, target: before, evidence: evidence) : nil
+            let preserved: Bool
+            if !verification.passed { preserved = false }
+            else if op.retirementReverification == true { preserved = refresh?.preservesContent == true }
+            else { preserved = try await targetContainsInputs(op) }
             var result = verification
             result.passed = result.passed && preserved
             result.details.append(preserved ? "原始资源逐字节一致，方向、画面、时长和音轨保持" : "原始资源一致性尚未确认")
@@ -374,7 +394,8 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
             }
             try await store.recordLivePhotoVerification(operationID: op.id, verification: result,
                 inventoryEvidence: result.passed && evidence.descriptor != nil ? evidence : nil,
-                expectedInventoryGeneration: reviewGeneration)
+                expectedInventoryGeneration: reviewGeneration, expectedOperation: op, retirementRefresh: refresh,
+                verificationValidities: evidence.validities)
             return true
         case .readyToRetire:
             guard !paused, let target = op.targetID else { return false }
@@ -384,7 +405,10 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
             if try await store.requestLivePhotoReview(assetIDs: op.oldAssetIDs + [target], context: op.context) { return false }
             let generation = try await photos.candidateSnapshot().generation
             let targetDescriptor = try await photos.livePhotoAssets(assetIDs: [target], context: op.context).first
-            guard targetDescriptor?.isLivePhoto == true, targetDescriptor?.revision == op.verification?.revision else { throw PhotoKitGatewayError.libraryChanged }
+            guard let targetDescriptor else { throw PhotosRepresentationError.unavailable }
+            if !targetDescriptor.isLivePhoto || targetDescriptor.revision != op.verification?.revision {
+                return try await requestRetirementReverification(op, reason: "target-revision")
+            }
             var reasons = [String]()
             for id in op.oldAssetIDs {
                 guard let frozen = op.oldSnapshots[id] else { reasons.append("旧项目快照未知"); continue }
@@ -392,9 +416,11 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
                 let descriptor = try await photos.livePhotoAssets(assetIDs: [id], context: op.context).first
                 // Metadata values do not gate cleanup. Current resource versions and
                 // any unpreserved edits/extra content still require separate proof.
-                guard current.revision == frozen.revision, descriptor?.revision == frozen.revision,
-                      descriptor?.isLivePhoto == false else { throw PhotoKitGatewayError.libraryChanged }
-                let preserved = try await oldResourcePreserved(id: id, target: targetDescriptor!, op: op)
+                guard let descriptor else { throw PhotosRepresentationError.unavailable }
+                if current.revision != frozen.revision || descriptor.revision != frozen.revision || descriptor.isLivePhoto {
+                    return try await requestRetirementReverification(op, reason: "component-revision")
+                }
+                let preserved = try await oldResourcePreserved(id: id, target: targetDescriptor, op: op)
                 if case .retain(let why) = LivePhotoRetirementPolicy.evaluate(old: current, resourcePreserved: preserved) { reasons += why }
             }
             guard reasons.isEmpty else {
@@ -428,6 +454,115 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
             return true
         default: return false
         }
+    }
+    private func requestRetirementReverification(_ op: LivePhotoOperation, reason: String) async throws -> Bool {
+        guard !paused else { return false }
+        let changed = try await store.beginLivePhotoReverification(expected: op)
+        if changed { diagnostics.state("live-photo-reverification", value: reason, fields: ["oldItems": String(op.oldAssetIDs.count)]) }
+        return changed
+    }
+
+    private func refreshRetirementInputs(_ op: LivePhotoOperation, target: LivePhotoAssetDescriptor,
+                                         evidence: LivePhotoVerificationEvidence) async throws -> LivePhotoRetirementRefresh? {
+        guard evidence.descriptor == target, evidence.verification.passed, !op.oldAssetIDs.contains(target.assetID),
+              let photoIndex = target.resourceKinds.firstIndex(of: .image),
+              let motionIndex = target.resourceKinds.firstIndex(of: .video),
+              target.resourceKinds.filter({ $0 == .image }).count == 1,
+              target.resourceKinds.filter({ $0 == .video }).count == 1 else { return nil }
+        let targetRefs: [MediaKind: LivePhotoResourceRef] = [.image: target.resources[photoIndex], .video: target.resources[motionIndex]]
+        let frozenRefs = [op.photo, op.motion] + (op.equivalentResources ?? [])
+        let retired = try await store.confirmedRetiredLivePhotoInputs(expected: op)
+        let ids = Set(frozenRefs.compactMap(\.assetID) + op.oldAssetIDs + [target.assetID]).subtracting(retired)
+        var generations = [String: Int64]()
+        for id in ids { generations[id] = try await store.livePhotoInventoryGeneration(context: op.context, assetID: id) }
+        let descriptors = try await photos.livePhotoAssets(assetIDs: ids.sorted(), context: op.context)
+        guard Set(descriptors.map(\.assetID)) == ids else { throw PhotosRepresentationError.unavailable }
+        guard descriptors.first(where: { $0.assetID == target.assetID }) == target else { throw LivePhotoReadDeferred.resourceChanged }
+        try await store.enqueueLivePhotoAssets(context: op.context, assets: descriptors, expectedGenerations: generations)
+        for descriptor in descriptors {
+            generations[descriptor.assetID] = try await store.livePhotoInventoryGeneration(context: op.context, assetID: descriptor.assetID)
+        }
+        func currentRef(_ ref: LivePhotoResourceRef, kind: MediaKind) throws -> LivePhotoResourceRef {
+            guard let id = ref.assetID else { return ref }
+            if retired.contains(id) { return targetRefs[kind]! }
+            let matches = descriptors.first(where: { $0.assetID == id })?.resources.filter { $0.key == ref.key } ?? []
+            guard matches.count == 1 else { throw PhotosRepresentationError.ambiguousResource }
+            return matches[0]
+        }
+        let photo = try currentRef(op.photo, kind: .image), motion = try currentRef(op.motion, kind: .video)
+        var proof = LivePhotoRetirementRefresh(retiredAssets: retired, photo: photo, motion: motion,
+            equivalentResources: [], oldSnapshots: [:], descriptors: descriptors, generations: generations,
+            observations: [], validities: evidence.validities)
+        var sourceRefs = Set([photo, motion].filter { $0.sourceFileID != nil })
+        for id in op.sourceFileIDs {
+            guard let stamp = op.sourceStamps?[id.uuidString] else { throw PhotosRepresentationError.unavailable }
+            sourceRefs.insert(.source(fileID: id, stamp: stamp))
+        }
+        func finish(_ preserved: Bool) async throws -> LivePhotoRetirementRefresh {
+            guard !paused, try await photos.livePhotoLibraryContext() == op.context else { throw CancellationError() }
+            for ref in sourceRefs {
+                guard case .source(let id, let stamp) = ref,
+                      try await store.livePhotoSourceMayParticipate(id), let file = try await store.sourceFile(id: id), sourceAdmission(file.file) else { throw PhotosAdmissionDeferred() }
+                guard file.file.stamp == stamp,
+                      try await DirectoryReader(sourceID: file.file.sourceID, executor: executor).stamp(of: file.file.url) == stamp else { throw LivePhotoReadDeferred.resourceChanged }
+                guard sourceAdmission(file.file), try await store.livePhotoSourceMayParticipate(id) else { throw PhotosAdmissionDeferred() }
+            }
+            for descriptor in descriptors {
+                guard try await photos.livePhotoAssets(assetIDs: [descriptor.assetID], context: op.context).first == descriptor else { throw LivePhotoReadDeferred.resourceChanged }
+            }
+            try proof.validities.forEach { try $0.requireCurrent() }
+            proof.preservesContent = preserved
+            return proof
+        }
+        var checks: [(LivePhotoResourceRef, MediaKind)] = []
+        for descriptor in descriptors where descriptor.assetID != target.assetID {
+            if op.oldAssetIDs.contains(descriptor.assetID), descriptor.isLivePhoto || descriptor.resources.count != 1 { return try await finish(false) }
+            for (i, ref) in descriptor.resources.enumerated() {
+                guard i < descriptor.resourceKinds.count, let kind = descriptor.resourceKinds[i] else { return try await finish(false) }
+                checks.append((ref, kind))
+            }
+        }
+        // Success history and source stamps are not evidence for a changed target.
+        for ref in sourceRefs {
+            guard let id = ref.sourceFileID, let file = try await store.sourceFile(id: id) else { throw PhotosRepresentationError.unavailable }
+            checks.append((ref, file.file.metadata.kind))
+        }
+        proof.equivalentResources = target.resources.filter { $0 == targetRefs[.image] || $0 == targetRefs[.video] }
+        for (ref, kind) in checks {
+            guard !paused else { throw CancellationError() }
+            let left = try await input(ref)
+            _ = try await admittedSourceFile(ref)
+            let inspection = try await metadata.inspect(resource: left, kind: kind)
+            if let validity = left.validity { try validity.requireCurrent(); proof.validities.append(validity) }
+            if case .unresolved = inspection { throw PhotosRepresentationError.unavailable }
+            guard case .identified(let identity) = inspection, identity.contentIdentifier == op.contentIdentifier,
+                  identity.role == (kind == .image ? .photo : .motion), kind != .video || identity.stillImageTime != nil,
+                  let counterpart = targetRefs[kind] else { return try await finish(false) }
+            let right: LivePhotoResourceLease
+            do { right = try await input(counterpart) }
+            catch LivePhotoResourceReadError.budgetBusy(let attempted) {
+                if left.encodedBytes + attempted > budget.limits.maxEncodedBytes { throw LivePhotoResourceReadError.workingSetLimit }
+                throw LivePhotoResourceReadError.budgetBusy(resourceBytes: attempted)
+            }
+            let source = try await admittedSourceFile(ref)
+            let sourceGate = sourceAdmission, pauseGate = admission
+            let equal = try await executor.execute(sourceID: UUID()) {
+                guard pauseGate.allowed, source.map(sourceGate) ?? true else { throw PhotosAdmissionDeferred() }
+                return try LivePhotoResourceLease.filesEqual(left.url, right.url)
+            }
+            if let validity = right.validity { try validity.requireCurrent(); proof.validities.append(validity) }
+            guard equal else { return try await finish(false) }
+            if ref.assetID != nil { proof.observations.append(.init(resource: ref, inspection: inspection)); proof.equivalentResources.append(ref) }
+        }
+        for id in op.oldAssetIDs {
+            let snapshot = try await photos.livePhotoPreservationSnapshot(assetID: id, context: op.context)
+            guard snapshot.revision == descriptors.first(where: { $0.assetID == id })?.revision else { throw LivePhotoReadDeferred.resourceChanged }
+            // Metadata never blocks; edits, extra content and shared relationships still do.
+            guard case .eligible = LivePhotoRetirementPolicy.evaluate(old: snapshot, resourcePreserved: true) else { return try await finish(false) }
+            proof.oldSnapshots[id] = snapshot
+        }
+        proof.equivalentResources = Array(Set(proof.equivalentResources))
+        return try await finish(true)
     }
     private func reopenChangedLimitedResources(_ op: LivePhotoOperation) async throws -> Bool {
         guard !paused, !op.holdsUnknownMutation else { return false }
@@ -585,11 +720,20 @@ public actor LivePhotoCoordinator: LivePhotoDirectoryObserving {
         if case .source(let id, let stamp) = ref {
             guard let file = try await store.sourceFile(id: id), file.file.stamp == stamp else { throw PhotoKitGatewayError.libraryChanged }
             guard !paused else { throw CancellationError() }
+            guard try await store.livePhotoSourceMayParticipate(id), sourceAdmission(file.file) else { throw PhotosAdmissionDeferred() }
             guard try await DirectoryReader(sourceID: file.file.sourceID, executor: executor).stamp(of: file.file.url) == stamp else { throw PhotoKitGatewayError.libraryChanged }
             guard !paused else { throw CancellationError() }
+            guard try await store.livePhotoSourceMayParticipate(id), sourceAdmission(file.file) else { throw PhotosAdmissionDeferred() }
             return .init(url: file.file.url)
         }
         return try await photos.readLivePhotoResource(ref, purpose: .completion, budget: budget)
+    }
+    private func admittedSourceFile(_ ref: LivePhotoResourceRef) async throws -> SourceFile? {
+        guard !paused else { throw CancellationError() }
+        guard let id = ref.sourceFileID else { return nil }
+        guard try await store.livePhotoSourceMayParticipate(id), let file = try await store.sourceFile(id: id),
+              sourceAdmission(file.file), !paused else { throw PhotosAdmissionDeferred() }
+        return file.file
     }
     private func inputs(_ first: LivePhotoResourceRef, _ second: LivePhotoResourceRef) async throws -> (LivePhotoResourceLease, LivePhotoResourceLease) {
         attemptedResources = [first, second]

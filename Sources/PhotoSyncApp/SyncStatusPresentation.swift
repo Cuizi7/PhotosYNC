@@ -54,8 +54,10 @@ struct SyncStatusPresentation {
         if enabledSourceIDs.isEmpty && !snapshot.hasLivePhotoWork && !livePhotoRunnable(.identification) && !livePhotoRunnable(.completion) { return "请添加或启用来源目录" }
         if livePhotoNeedsAttention { return Self.livePhotoAttentionText }
         if status == .paused && snapshot.activeWork { return "当前操作结束后暂停，已完成的结果会保留。" }
+        if [.waiting, .preparing, .running].contains(status), enabledIssues(for: enabledSourceIDs).contains(where: \.isSourceAvailability) {
+            return "来源目录暂不可用，连接恢复后自动继续"
+        }
         if status == .waiting {
-            if enabledIssues(for: enabledSourceIDs).contains(where: \.isSourceAvailability) { return "来源目录暂不可用，连接恢复后自动继续" }
             if snapshot.livePhotoActivities.contains(.draining) { return "等待系统结束资源读取，完成后自动继续。" }
             if (snapshot.livePhotoInventory?.retryWaiting ?? 0) > 0 || snapshot.livePhotoIssue != nil || snapshot.livePhotoWork.retryWaitingGroups > 0 { return "部分项目暂时无法读取，稍后自动重试" }
             if let issue = snapshot.indexProgress?.issue { return issue }
@@ -138,9 +140,9 @@ struct SyncStatusPresentation {
         if identifying || completing || snapshot.hasLivePhotoWork || snapshot.livePhotoActivities.contains(where: { $0 != .idle }) {
             let inventory = snapshot.livePhotoInventory
             let known = inventory?.phase != .enumerating
-            let stillIdentifying = identifying || inventory.map { $0.phase != .completed || $0.pending > 0 || $0.unresolved > 0 } == true
-            let text = stillIdentifying && (!completing || identifying) ? inventory.map { known ? "已处理 \($0.processed) / \($0.inventoried) 项" : "已处理 \($0.processed) 项" } : nil
-            let fraction = stillIdentifying && !completing && known ? ((inventory?.inventoried ?? 0) > 0 ? min(1, Double(inventory!.processed) / Double(inventory!.inventoried)) : 0) : nil
+            let stillIdentifying = inventory.map { $0.phase != .completed || $0.pending > 0 || $0.unresolved > 0 } == true
+            let text = stillIdentifying ? inventory.map { known ? "已处理 \($0.processed) / \($0.inventoried) 项" : "已处理 \($0.processed) 项" } : nil
+            let fraction = stillIdentifying && known ? ((inventory?.inventoried ?? 0) > 0 ? min(1, Double(inventory!.processed) / Double(inventory!.inventoried)) : 0) : nil
             let active = !snapshot.isPaused && !snapshot.storageRetryPending && !unknownMutation && (identifying || completing)
             let attention = (inventory?.requiresAttention ?? 0) > 0 || snapshot.livePhotoWork.requiresAttentionGroups > 0
             let subtitle = snapshot.isPaused ? "Live Photo 已暂停" : unknownMutation ? "Live Photo 等待确认" : active ? "正在配对 Live Photo" : attention ? "Live Photo 需处理" : "Live Photo 等待恢复"

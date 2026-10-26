@@ -89,6 +89,9 @@ class NativeSceneRunnerTests(unittest.TestCase):
         self.assertEqual(target["TestHostPath"], str(self.root / "products/Debug/Runner.app"))
         self.assertEqual(target["UITargetAppPath"], str(self.root / "QA.app"))
         self.assertEqual(target["EnvironmentVariables"]["PHOTOSYNC_NATIVE_OUTPUT"], str(self.root))
+        self.assertEqual(target["DefaultTestExecutionTimeAllowance"], 300,
+                         "The expanded 64-frame matrix needs five minutes inside the existing eight-minute cap")
+        self.assertEqual(target["EnvironmentVariables"].get("PHOTOSYNC_NATIVE_CAPTURE_SECONDS"), "300")
         with self.assertRaises(ValueError):
             self.gate.configure_xctestrun(template, products=self.root, output=self.root, app=self.root / "QA.app",
                 bundle_id="com.example.PhotoSync", matrix=self.root / "matrix.json", settings_only=False,
