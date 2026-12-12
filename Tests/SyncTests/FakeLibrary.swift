@@ -50,6 +50,8 @@ final class FakeLibrary: PhotoLibrary {
                  bind: @escaping (String) throws -> Void) async -> Outcome {
         beforeWrite?()
         guard allowed() else { return .rejected("stopped") }
+        if case let .remove(old, target, _) = change,
+           !(old + [target]).allSatisfy({ items[$0.id]?.asset == $0 }) { return .rejected("stale") }
         currentWrites += 1
         maximumConcurrentWrites = max(currentWrites, maximumConcurrentWrites)
         defer { currentWrites -= 1 }

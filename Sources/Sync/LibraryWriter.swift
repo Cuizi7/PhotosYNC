@@ -71,6 +71,17 @@ final class LibraryWriter {
         self.library = library
     }
 
+    func create(_ upload: Import, allowed: @escaping () -> Bool) async throws -> Asset {
+        for file in upload.files { try file.validate() }
+        switch try await submit(.create(upload), allowed: allowed) {
+        case .unknown: throw SyncInterrupted.uncertain
+        case .rejected(let message): throw SyncProblem(message)
+        case .saved(let id):
+            guard let id, let target = try await library.lookup(id) else { throw SyncInterrupted.libraryChanged }
+            return target
+        }
+    }
+
     func submit(_ change: Change, allowed: @escaping () -> Bool = { true }) async throws -> Outcome {
         let admitted = lock.withLock {
             guard !active else { return false }

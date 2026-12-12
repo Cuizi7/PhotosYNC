@@ -43,7 +43,7 @@ actor VisualEncoder {
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: 4096
+            kCGImageSourceThumbnailMaxPixelSize: min(4096, max(photo.width, photo.height))
         ]
         guard let frame = CGImageSourceCreateThumbnailAtIndex(photo.source, photo.index, options as CFDictionary),
               let srgb = CGColorSpace(name: CGColorSpace.sRGB),

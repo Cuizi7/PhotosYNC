@@ -158,6 +158,14 @@ final class LibraryIndex {
         add(asset, analysis, part: .original)
     }
 
+    func register(_ asset: Asset, analysis: Analysis) throws {
+        include(asset, analysis: analysis)
+        try store.saveInfo(analysis.info, key: asset.key, part: .original, version: asset.revision)
+        if let fp = analysis.print {
+            try store.savePrint(fp, key: asset.key, part: .original, version: asset.revision)
+        }
+    }
+
     func duplicates(_ inputs: [Candidate]) -> [Bool] {
         var result = inputs.map { item in
             item.info.kind == .video && videos[item.file.name, default: []].contains {
