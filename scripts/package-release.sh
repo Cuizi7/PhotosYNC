@@ -58,7 +58,8 @@ binary="$app/Contents/MacOS/PhotosYNC"
 build=$(plutil -extract CFBundleVersion raw "$plist")
 [[ "$(plutil -extract LSUIElement raw "$plist")" == true ]]
 [[ -n "$(plutil -extract NSPhotoLibraryUsageDescription raw "$plist")" ]]
-lipo "$binary" -verify_arch arm64 x86_64
+lipo "$binary" -verify_arch arm64
+lipo "$binary" -verify_arch x86_64
 cmp "$src/Sources/Sync/Schema.sql" "$resources/Schema.sql"
 cmp "$src/$model/LICENSE-SSCD.txt" "$resources/LICENSE-SSCD.txt"
 cmp "$src/$weights" "$resources/SSCDLarge.mlmodelc/weights/weight.bin"
