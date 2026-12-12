@@ -1,0 +1,347 @@
+import Foundation
+import Photos
+
+final class PhotoKitLibrary: PhotoLibrary {
+    private let space = TemporarySpace(limit: 512 << 20)
+    private var library: PHPhotoLibrary { .shared() }
+
+    private func checkAccess() throws {
+        guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else {
+            throw SyncProblem("需要完整的照片访问权限")
+        }
+        if let error = library.unavailabilityReason { throw error }
+    }
+
+    private var fetchOptions: PHFetchOptions {
+        let options = PHFetchOptions()
+        options.includeHiddenAssets = true
+        options.includeAllBurstAssets = true
+        options.includeAssetSourceTypes = [.typeUserLibrary, .typeCloudShared, .typeiTunesSynced]
+        return options
+    }
+
+    func catalog() async throws -> [Asset] {
+        try checkAccess()
+        let all = PHAsset.fetchAssets(with: fetchOptions)
+        var result = [Asset]()
+        result.reserveCapacity(all.count)
+        for i in 0..<all.count {
+            try Task.checkCancellation()
+            if let item = autoreleasepool(invoking: { describe(all.object(at: i)) }) { result.append(item) }
+        }
+        try checkAccess()
+        return result
+    }
+
+    func lookup(_ id: String) async throws -> Asset? {
+        try checkAccess()
+        let asset = fetch(id).flatMap(describe)
+        try checkAccess()
+        return asset
+    }
+
+    private func fetch(_ id: String) -> PHAsset? {
+        PHAsset.fetchAssets(withLocalIdentifiers: [id], options: fetchOptions).firstObject
+    }
+
+    private func current(_ expected: Asset) throws -> PHAsset {
+        guard let asset = fetch(expected.id), describe(asset) == expected else {
+            throw SyncProblem("图库项目已变化，等待重新核对")
+        }
+        return asset
+    }
+
+    private func describe(_ asset: PHAsset) -> Asset? {
+        guard asset.mediaType == .image || asset.mediaType == .video else { return nil }
+        let kind: MediaKind = asset.mediaType == .image ? .photo : .video
+        let live = asset.mediaSubtypes.contains(.photoLive) || asset.playbackStyle == .livePhoto
+        let resources = PHAssetResource.assetResources(for: asset)
+        let roles = resources.map(\.type)
+        let main = Self.select(.original, for: kind, in: roles)
+        let revision = asset.modificationDate.map { String($0.timeIntervalSinceReferenceDate.bitPattern, radix: 16) }
+        return Asset(id: asset.localIdentifier, name: main.map { filename(resources[$0]) } ?? "",
+                     kind: kind, revision: revision, live: live, edited: asset.hasAdjustments,
+                     duration: asset.duration, protected: asset.sourceType != .typeUserLibrary || asset.burstIdentifier != nil,
+                     extraMotion: !live && roles.contains(.pairedVideo))
+    }
+
+    private func filename(_ resource: PHAssetResource) -> String {
+        if #available(macOS 27, *) { return resource.filename ?? "" }
+        return resource.originalFilename
+    }
+
+    static func select(_ part: Part, for kind: MediaKind, in roles: [PHAssetResourceType]) -> Int? {
+        let role: PHAssetResourceType
+        switch part {
+        case .original: role = kind == .photo ? .photo : .video
+        case .edit: role = kind == .photo ? .fullSizePhoto : .fullSizeVideo
+        case .motion:
+            guard kind == .photo else { return nil }
+            role = .pairedVideo
+        }
+        let found = roles.indices.filter { roles[$0] == role }
+        return found.count == 1 ? found[0] : nil
+    }
+
+    func resource(_ asset: Asset, part: Part) async throws -> Resource {
+        try checkAccess()
+        let resources = PHAssetResource.assetResources(for: try current(asset))
+        guard let i = Self.select(part, for: asset.kind, in: resources.map(\.type)) else {
+            throw SyncProblem("无法唯一确定照片或视频原件")
+        }
+        let resource = resources[i]
+        let request = try Download(name: filename(resource), space: space)
+        let file = try await request.read(resource)
+        try checkAccess()
+        _ = try current(asset)
+        return file
+    }
+
+    func playable(_ asset: Asset) async throws -> Bool {
+        try checkAccess()
+        let item = try current(asset)
+        guard item.mediaSubtypes.contains(.photoLive) else { return false }
+        let options = PHLivePhotoRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.isNetworkAccessAllowed = true
+        let (stream, reply) = AsyncThrowingStream<Bool, Error>.makeStream()
+        let manager = PHImageManager.default()
+        let request = manager.requestLivePhoto(for: item, targetSize: CGSize(width: 320, height: 320),
+                                               contentMode: .aspectFit, options: options) { live, info in
+            if let error = info?[PHImageErrorKey] as? Error { reply.finish(throwing: error) }
+            else if info?[PHImageCancelledKey] as? Bool == true { reply.finish(throwing: CancellationError()) }
+            else if info?[PHImageResultIsDegradedKey] as? Bool != true {
+                reply.yield(live != nil)
+                reply.finish()
+            }
+        }
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(600))
+            reply.finish(throwing: SyncProblem("实况照片播放验证超时"))
+        }
+        defer { deadline.cancel(); manager.cancelImageRequest(request) }
+        for try await canPlay in stream { return canPlay }
+        throw CancellationError()
+    }
+
+    static func roles(_ upload: Import) -> [(PHAssetResourceType, Resource)] {
+        var roles: [(PHAssetResourceType, Resource)] = []
+        if let photo = upload.photo { roles.append((.photo, photo)) }
+        if let video = upload.video { roles.append((upload.photo == nil ? .video : .pairedVideo, video)) }
+        return roles
+    }
+
+    static func options(_ name: String) -> PHAssetResourceCreationOptions {
+        let options = PHAssetResourceCreationOptions()
+        options.shouldMoveFile = false
+        if !name.isEmpty { options.originalFilename = name }
+        return options
+    }
+
+    static func safe(_ asset: Asset, roles: [PHAssetResourceType], shared: Bool) -> Bool {
+        guard !asset.live, !asset.edited, !asset.protected, !shared, asset.revision != nil else { return false }
+        if asset.extraMotion {
+            return asset.kind == .photo && roles.count == 2 && roles.contains(.photo) && roles.contains(.pairedVideo)
+        }
+        return roles == [asset.kind == .photo ? .photo : .video]
+    }
+
+    private func albums(_ asset: PHAsset) -> [PHAssetCollection] {
+        let result = PHAssetCollection.fetchAssetCollectionsContaining(asset, with: .album, options: nil)
+        return (0..<result.count).map { result.object(at: $0) }
+    }
+
+    private func victims(_ old: [Asset], keeping target: Asset, pair: PairRecord) throws -> [PHAsset] {
+        let saved = try current(target)
+        let roles = PHAssetResource.assetResources(for: saved).map(\.type)
+        guard target.id == pair.target, target.revision != nil, saved.mediaSubtypes.contains(.photoLive),
+              Self.select(.original, for: .photo, in: roles) != nil,
+              Self.select(.motion, for: .photo, in: roles) != nil,
+              !old.isEmpty, Set(old.map(\.id)) == Set(pair.members), Set(pair.members).count == old.count,
+              !pair.members.contains(target.id) else { throw SyncProblem("实况照片或待清理范围已变化") }
+        return try old.map { value in
+            let asset = try current(value)
+            let roles = PHAssetResource.assetResources(for: asset).map(\.type)
+            let shared = albums(asset).contains { $0.assetCollectionSubtype == .albumCloudShared }
+            guard Self.safe(value, roles: roles, shared: shared), asset.canPerform(.delete) else {
+                throw SyncProblem("保留含额外内容、共享关系或受保护的旧项")
+            }
+            return asset
+        }
+    }
+
+    // The change block and its completion run in order on PhotoKit's queue.
+    private final class Attempt: @unchecked Sendable {
+        var id: String?
+        var refused: Error?
+        let change: Change
+        init(_ change: Change) { self.change = change }
+    }
+
+    func perform(_ change: Change, allowed: @escaping () -> Bool,
+                 bind: @escaping (String) throws -> Void) async -> Outcome {
+        let attempt = Attempt(change)
+        func admit() throws {
+            try checkAccess()
+            guard allowed() else { throw CancellationError() }
+        }
+        do { try admit() } catch { return .rejected(error.localizedDescription) }
+        return await withCheckedContinuation { completion in
+            library.performChanges {
+                do {
+                    try admit()
+                    switch attempt.change {
+                    case .create(let upload):
+                        let previous = try upload.previous.map(self.current)
+                        let albums = Set(previous.flatMap(self.albums).filter {
+                            $0.assetCollectionSubtype == .albumRegular && $0.canPerform(.addContent)
+                        })
+                        for source in upload.files { try source.validate() }
+                        try admit()
+                        let create = PHAssetCreationRequest.forAsset()
+                        guard let placeholder = create.placeholderForCreatedAsset else {
+                            throw SyncProblem("未取得新建项目标识")
+                        }
+                        try bind(placeholder.localIdentifier)
+                        for source in upload.files { try source.validate() }
+                        try admit()
+                        attempt.id = placeholder.localIdentifier
+                        for (role, resource) in Self.roles(upload) {
+                            create.addResource(with: role, fileURL: resource.url, options: Self.options(resource.name))
+                        }
+                        if let first = previous.first(where: { $0.mediaType == .image }) ?? previous.first {
+                            if let date = first.creationDate { create.creationDate = date }
+                            if let location = first.location { create.location = location }
+                            create.isFavorite = previous.contains(where: \.isFavorite)
+                            create.isHidden = previous.contains(where: \.isHidden)
+                            for album in albums {
+                                PHAssetCollectionChangeRequest(for: album)?.addAssets([placeholder] as NSArray)
+                            }
+                        }
+                    case let .remove(old, target, pair):
+                        let victims = try self.victims(old, keeping: target, pair: pair)
+                        try admit()
+                        PHAssetChangeRequest.deleteAssets(victims as NSArray)
+                    }
+                } catch { attempt.refused = error }
+            } completionHandler: { success, error in
+                if let refusal = attempt.refused { completion.resume(returning: .rejected(refusal.localizedDescription)) }
+                else if success { completion.resume(returning: .saved(attempt.id)) }
+                else { completion.resume(returning: Self.failure(error)) }
+            }
+        }
+    }
+
+    static func failure(_ error: Error?) -> Outcome {
+        guard let failure = error as? PHPhotosError else { return .unknown }
+        switch failure.code {
+        case .userCancelled, .accessRestricted, .accessUserDenied, .invalidResource, .missingResource,
+             .changeNotSupported, .requestNotSupportedForAsset, .notEnoughSpace:
+            return .rejected(failure.localizedDescription)
+        default: return .unknown
+        }
+    }
+}
+
+final class TemporarySpace {
+    private let lock = NSLock()
+    private let limit: Int
+    private var bytes = 0
+    var used: Int { lock.withLock { bytes } }
+    init(limit: Int) { self.limit = limit }
+
+    func reserve(_ count: Int) throws {
+        try lock.withLock {
+            guard bytes <= limit - count else { throw SyncProblem("图库原件超出临时空间上限") }
+            bytes += count
+        }
+    }
+
+    func release(_ count: Int) { lock.withLock { bytes -= count } }
+}
+
+final class Download: @unchecked Sendable {
+    let url: URL
+    private let name: String
+    private let space: TemporarySpace
+    private let file: FileHandle
+    private let lock = NSLock()
+    private var bytes = 0
+    private var failure: Error?
+    private var lastActivity = ProcessInfo.processInfo.systemUptime
+
+    init(name: String, space: TemporarySpace) throws {
+        let suffix = (name as NSString).pathExtension
+        let safeExtension = suffix.range(of: "^[a-zA-Z0-9]{1,12}$", options: .regularExpression) == nil ? "" : "." + suffix
+        url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + safeExtension)
+        self.name = name
+        self.space = space
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else { throw MediaError.invalid }
+        file = try FileHandle(forWritingTo: url)
+    }
+
+    func receive(_ data: Data) throws {
+        try lock.withLock {
+            if let failure { throw failure }
+            do {
+                try space.reserve(data.count)
+                bytes += data.count
+                try file.write(contentsOf: data)
+                lastActivity = ProcessInfo.processInfo.systemUptime
+            } catch {
+                failure = error
+                throw error
+            }
+        }
+    }
+
+    func cancel() { lock.withLock { failure = failure ?? CancellationError() } }
+
+    // Only the physical terminal callback, or the last consumer of a successful
+    // download, may remove the file and return its reserved bytes.
+    func finish(_ error: Error?) throws -> Resource {
+        try lock.withLock {
+            let cleanup = { [url, space, bytes] in
+                try? FileManager.default.removeItem(at: url)
+                space.release(bytes)
+            }
+            do {
+                try file.close()
+                if let problem = failure ?? error { throw problem }
+                guard bytes > 0 else { throw MediaError.invalid }
+                return Resource(url, named: name, release: cleanup)
+            } catch { cleanup(); throw error }
+        }
+    }
+
+    func read(_ resource: PHAssetResource) async throws -> Resource {
+        let (stream, reply) = AsyncThrowingStream<Resource, Error>.makeStream()
+        let manager = PHAssetResourceManager.default()
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true
+        let token = manager.requestData(for: resource, options: options) { [self] data in
+            do { try receive(data) } catch { reply.finish(throwing: error) }
+        } completionHandler: { [self] error in
+            do { reply.yield(try finish(error)); reply.finish() }
+            catch { reply.finish(throwing: error) }
+        }
+        let timeout = Task {
+            while !Task.isCancelled {
+                try await Task.sleep(for: .seconds(5))
+                if lock.withLock({ ProcessInfo.processInfo.systemUptime - lastActivity >= 600 }) {
+                    reply.finish(throwing: SyncProblem("下载图库原件超时"))
+                    return
+                }
+            }
+        }
+        defer { timeout.cancel() }
+        do {
+            for try await output in stream { return output }
+            throw CancellationError()
+        } catch {
+            cancel()
+            manager.cancelDataRequest(token)
+            throw error
+        }
+    }
+}
