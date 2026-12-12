@@ -2,7 +2,7 @@ import Foundation
 import Photos
 
 final class PhotoKitLibrary: PhotoLibrary {
-    private let space = TemporarySpace(limit: 512 << 20)
+    private let space = TemporarySpace()
     private var library: PHPhotoLibrary { .shared() }
 
     private func checkAccess() throws {
@@ -269,7 +269,7 @@ final class TemporarySpace {
     private let limit: Int
     private var bytes = 0
     var used: Int { lock.withLock { bytes } }
-    init(limit: Int) { self.limit = limit }
+    init(limit: Int = 2 << 30) { self.limit = limit }
 
     func reserve(_ count: Int) throws {
         try lock.withLock {

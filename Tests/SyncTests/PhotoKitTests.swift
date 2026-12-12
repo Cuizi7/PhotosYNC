@@ -39,6 +39,19 @@ final class PhotoKitTests: XCTestCase {
         XCTAssertEqual(space.used, 0)
     }
 
+    func testTemporaryOriginalsShareTwoGiBAndReturnSpace() throws {
+        let space = TemporarySpace()
+        let gib = 1 << 30
+        try space.reserve(gib)
+        try space.reserve(gib)
+        XCTAssertThrowsError(try space.reserve(1))
+        XCTAssertEqual(space.used, 2 * gib)
+        space.release(gib)
+        try space.reserve(gib)
+        space.release(2 * gib)
+        XCTAssertEqual(space.used, 0)
+    }
+
     func testFinalAdmission() throws {
         let old = Asset(id: "old", name: "x.mov", kind: .video, revision: "a")
         let live = Asset(id: "live", name: "p.heic", kind: .photo, revision: "b", live: true)
