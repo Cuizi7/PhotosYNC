@@ -7,6 +7,7 @@ final class FakeLibrary: PhotoLibrary {
     }
 
     var items = [String: Item]()
+    var reportedName: String?
     var beforeWrite: (() -> Void)?
     var beforeCallback: (() -> Void)?
     var onRead: ((String, Part) -> Void)?
@@ -73,7 +74,7 @@ final class FakeLibrary: PhotoLibrary {
             let live = upload.photo != nil && upload.video != nil
             var files: [Part: URL] = [.original: primary.url]
             if live { files[.motion] = upload.video?.url }
-            let asset = Asset(id: id, name: primary.name, kind: upload.photo == nil ? .video : .photo,
+            let asset = Asset(id: id, name: reportedName ?? primary.name, kind: upload.photo == nil ? .video : .photo,
                               revision: "1", live: live)
             items[id] = Item(asset: asset, files: files)
             beforeCallback?()

@@ -121,6 +121,6 @@ final class IndexTests: XCTestCase {
         fake.denied[asset.id] = [.original]
         let (index, _) = try await refresh()
         let same = Candidate(file: candidate, analysis: Analysis(info: MediaInfo(kind: .photo), print: fp))
-        XCTAssertEqual(index.duplicates([same]), [true])
+        XCTAssertEqual(index.photoMatches([same]), [true])
     }
 }

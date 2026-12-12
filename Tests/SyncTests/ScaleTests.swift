@@ -45,7 +45,7 @@ final class ScaleTests: XCTestCase {
             let query = Date()
             let batch = [last, edited, printAt(3), printAt(4), printAt(1, size: 101)]
                 .map { Candidate(file: file, analysis: Analysis(info: info, print: $0)) }
-            XCTAssertEqual(index.duplicates(batch), [true, true, true, false, false])
+            XCTAssertEqual(index.photoMatches(batch), [true, true, true, false, false])
             XCTAssertEqual(fake.reads.count, 0)
             try store.execute("SELECT total_changes()") { XCTAssertEqual($0.int(0) - writes, 0) }
             print("100k seed \(start.timeIntervalSince(cold))s, warm \(query.timeIntervalSince(start))s, query \(Date().timeIntervalSince(query))s")

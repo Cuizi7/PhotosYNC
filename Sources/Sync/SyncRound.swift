@@ -155,17 +155,26 @@ final class SyncRound {
             } catch { try handle(error, file: group[0].file) }
         }
 
-        var saved = [Candidate]()
+        var savedPhotos = [Fingerprint]()
         progress.issues += try await index.prepareVideos(ordinary)
-        let matches = index.duplicates(ordinary)
-        for (input, duplicate) in zip(ordinary, matches) {
+        let matches = index.photoMatches(ordinary)
+        for (input, photoMatch) in zip(ordinary, matches) {
             try check()
             let file = input.file
             if file.kind == .photo && !index.modelAvailable {
                 progress.retryCount += 1
                 continue
             }
-            if duplicate || saved.contains(where: { input.matches($0) }) {
+            let duplicate: Bool
+            if file.kind == .video {
+                // A previous save in this batch may have introduced another filename.
+                duplicate = index.matchesVideo(input)
+            } else if let source = input.analysis.print {
+                duplicate = photoMatch || savedPhotos.contains { Matching.covers($0, source: source) }
+            } else {
+                duplicate = false
+            }
+            if duplicate {
                 try skip([input], reason: file.kind == .photo ? "视觉匹配且尺寸覆盖" : "同名视频且无明确冲突")
                 continue
             }
@@ -174,8 +183,8 @@ final class SyncRound {
                 let upload = Import(files: [file], photo: file.kind == .photo ? resource : nil,
                                     video: file.kind == .video ? resource : nil)
                 let target = try await writer.create(upload, allowed: allowed)
-                try index.register(target, analysis: input.analysis)
-                saved.append(input)
+                try index.register(target, analysis: input.analysis, sourceName: file.name)
+                if let fp = input.analysis.print { savedPhotos.append(fp) }
                 progress.imported += 1
             } catch { try handle(error, file: file) }
         }
@@ -190,14 +199,5 @@ final class SyncRound {
         for item in group { try store.record(item.file, skipped: reason) }
         progress.skipped += group.count
         progress.decisions[reason, default: 0] += group.count
-    }
-}
-
-private extension Candidate {
-    func matches(_ other: Candidate) -> Bool {
-        guard info.kind == other.info.kind else { return false }
-        if info.kind == .video { return file.name == other.file.name && Matching.sameVideo(info, other.info) }
-        guard let source = analysis.print, let candidate = other.analysis.print else { return false }
-        return Matching.covers(candidate, source: source)
     }
 }

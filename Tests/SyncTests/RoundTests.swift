@@ -201,6 +201,67 @@ final class RoundTests: XCTestCase {
         XCTAssertTrue(fake.writes.isEmpty)
     }
 
+    func testVideoSourceNameSurvivesPhotosRenameInSameRound() async throws {
+        fake.reportedName = "clock.mov"
+        try disk.put("a/other.mov", "above.mov")
+        try disk.put("a/nested/other.mov", "above.mov")
+
+        let result = await round().run(sources: [source])
+        XCTAssertEqual(result.phase, .complete)
+        XCTAssertEqual(result.imported, 1)
+        XCTAssertEqual(result.skipped, 1)
+    }
+
+    func testNextVideoInBatchSeesNameReturnedByPhotos() async throws {
+        fake.reportedName = "clock.mov"
+        try disk.put("a/other.mov", "above.mov")
+        try disk.put("a/clock.mov", "above.mov")
+        let scan = SyncRound(store: store, library: fake, encoder: encoder) { folder, url in
+            var page = try await folder.list(url)
+            // SourceScan consumes the last job first. Save other.mov before checking clock.mov.
+            page.files.sort { $0.name < $1.name }
+            return page
+        }
+        let result = await scan.run(sources: [source])
+        XCTAssertEqual(result.phase, .complete)
+        XCTAssertEqual(result.skipped, 1)
+        XCTAssertEqual(fake.writes, [["other.mov"]])
+    }
+
+    func testVideoSourceAndLibraryNamesBothMatchAfterReopening() async throws {
+        fake.reportedName = "clock.mov"
+        try disk.put("a/Clock.mov", "above.mov")
+        let first = await round().run(sources: [source])
+        XCTAssertEqual(first.imported, 1)
+
+        store = nil
+        store = try Store(at: disk.database)
+        fake.reportedName = nil
+        try disk.put("b/Clock.mov", "above.mov")
+        try disk.put("b/nested/clock.mov", "above.mov")
+        try disk.put("b/another/CLOCK.mov", "above.mov")
+        let result = await round().run(sources: [other])
+        XCTAssertEqual(result.phase, .complete)
+        XCTAssertEqual(result.skipped, 2)
+        XCTAssertEqual(result.imported, 1)
+        XCTAssertEqual(fake.writes, [["Clock.mov"], ["CLOCK.mov"]])
+    }
+
+    func testVideoSourceNameDoesNotOverrideConflictingCaptureTimes() async throws {
+        for (folder, second) in [(source!, Int64(10)), (other!, Int64(11))] {
+            let url = try disk.put(folder.root.lastPathComponent + "/other.mov", "above.mov")
+            let file = try SourceFile(folder: folder, url: url, kind: .video)
+            try store.saveInfo(MediaInfo(kind: .video, second: second),
+                               key: file.fileKey, part: .original, version: file.stamp)
+        }
+        fake.reportedName = "clock.mov"
+        let first = await round().run(sources: [source])
+        let second = await round().run(sources: [other])
+        XCTAssertEqual(first.imported, 1)
+        XCTAssertEqual(second.imported, 1)
+        XCTAssertEqual(second.skipped, 0)
+    }
+
     func testLongMoviesCompareMetadataWhenNamesCollide() async throws {
         fake.add("above.mov", id: "long")
         fake.items["long"]?.asset.duration = 11

@@ -89,15 +89,17 @@ final class LibraryIndex {
             status.checked += 1
             report(status)
         }
-        // Past imports remain duplicate candidates even after the user removes
-        // a target. Do not count a cached skip as a successful import.
-        let visible = Set(assets.keys)
+        // Photos can return the first filename used for identical video bytes.
+        // Keep the successful source name even when that target is still visible.
         try store.forEachImport { path, version, id in
-            guard !visible.contains(id) || missing.contains(id) else { return }
+            let name = (path as NSString).lastPathComponent
+            if let target = assets[id], !missing.contains(id) {
+                guard target.kind == .video, target.name != name else { return }
+            }
             let cached = try store.cached(path, part: .original, version: version)
             if let fp = cached.previous, cached.visualReady { photos.append(fp) }
             if let info = cached.info, info.kind == .video {
-                videos[URL(fileURLWithPath: path).lastPathComponent, default: []].append(info)
+                videos[name, default: []].append(info)
             }
         }
     }
@@ -161,12 +163,6 @@ final class LibraryIndex {
         }
     }
 
-    private func add(_ asset: Asset, _ analysis: Analysis, part: Part) {
-        if let fp = analysis.print { photos.append(fp) }
-        if asset.kind == .video { videos[asset.name, default: []].append(analysis.info) }
-        if part == .original { rememberIdentity(asset, analysis.info) }
-    }
-
     func members(of identity: String) -> [Asset] { groups[identity] ?? [] }
 
     // Long videos skip Live Photo discovery, not the same-name metadata test.
@@ -187,25 +183,29 @@ final class LibraryIndex {
         return failures
     }
 
-    func include(_ asset: Asset, analysis: Analysis) {
-        guard assets.updateValue(asset, forKey: asset.id) == nil else { return }
-        add(asset, analysis, part: .original)
-    }
-
-    func register(_ asset: Asset, analysis: Analysis) throws {
-        include(asset, analysis: analysis)
+    func register(_ asset: Asset, analysis: Analysis, sourceName: String? = nil) throws {
+        if assets.updateValue(asset, forKey: asset.id) == nil {
+            rememberIdentity(asset, analysis.info)
+            if let fp = analysis.print { photos.append(fp) }
+            if asset.kind == .video {
+                videos[asset.name, default: []].append(analysis.info)
+                if let sourceName, sourceName != asset.name {
+                    videos[sourceName, default: []].append(analysis.info)
+                }
+            }
+        }
         try store.saveInfo(analysis.info, key: asset.key, part: .original, version: asset.revision)
         if let fp = analysis.print {
             try store.savePrint(fp, key: asset.key, part: .original, version: asset.revision)
         }
     }
 
-    func duplicates(_ inputs: [Candidate]) -> [Bool] {
-        var result = inputs.map { item in
-            item.info.kind == .video && videos[item.file.name, default: []].contains {
-                Matching.sameVideo($0, item.info)
-            }
-        }
+    func matchesVideo(_ input: Candidate) -> Bool {
+        videos[input.file.name, default: []].contains { Matching.sameVideo($0, input.info) }
+    }
+
+    func photoMatches(_ inputs: [Candidate]) -> [Bool] {
+        var result = Array(repeating: false, count: inputs.count)
         let indices = inputs.indices.filter { inputs[$0].analysis.print?.vector.count == 1024 }
         for offset in stride(from: 0, to: indices.count, by: 8) {
             let batch = indices.dropFirst(offset).prefix(8)

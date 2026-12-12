@@ -116,9 +116,11 @@ final class LivePhoto {
     }
 
     private func matches(_ file: SourceFile, _ original: Resource) async throws -> Bool {
-        try await writer.reads.perform(file.sourceID) { [allowed] in
+        try await writer.reads.perform(file.sourceID) { [allowed, reads = writer.reads] in
             try file.validate()
-            let same = try Self.equalBytes(Resource(file.url), original, allowed: allowed)
+            let same = try Self.equalBytes(Resource(file.url), original, allowed: allowed) {
+                reads.progressed(file.sourceID)
+            }
             try file.validate()
             return same
         }
@@ -216,7 +218,8 @@ final class LivePhoto {
         }
     }
 
-    private static func equalBytes(_ left: Resource, _ right: Resource, allowed: () -> Bool) throws -> Bool {
+    private static func equalBytes(_ left: Resource, _ right: Resource, allowed: () -> Bool,
+                                   progressed: () -> Void = {}) throws -> Bool {
         defer { withExtendedLifetime((left, right)) {} }
         let first = try FileHandle(forReadingFrom: left.url)
         defer { try? first.close() }
@@ -228,6 +231,7 @@ final class LivePhoto {
             let b = try second.read(upToCount: 1 << 20)
             if a != b { return false }
             if a == nil { return true }
+            progressed()
         }
     }
 }

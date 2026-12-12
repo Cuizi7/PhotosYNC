@@ -94,6 +94,27 @@ final class LivePhotoTests: XCTestCase {
         XCTAssertTrue(fake.writes.isEmpty)
     }
 
+    func testLiveComparisonTimesOutOnlyWhenReadsStopProgressing() async throws {
+        fake.add("paired.jpg", id: "native", paired: "paired.mov")
+        let input = try await candidate("paired.mov")
+        let index = try await session().index
+        let lock = NSLock()
+        var time = 0.0
+        let reads = SourceReads(clock: { lock.withLock { time } })
+        let writer = LibraryWriter(store, fake, reads: reads)
+        let live = LivePhoto(index, writer: writer) {
+            // Simulate 20 seconds per read, including the last read at EOF.
+            if reads.occupied > 0 {
+                let elapsed = lock.withLock { time += 20; return time }
+                if elapsed == 40 { Thread.sleep(forTimeInterval: 0.55) }
+            }
+            return true
+        }
+        let result = try await live.resolve([input])
+        XCTAssertEqual(result, .covered)
+        XCTAssertEqual(try store.pair(identity)?.covered[input.file.fileKey], input.file.stamp)
+    }
+
     func testProtectOriginals() async throws {
         fake.add("paired.jpg", id: "live", paired: "paired.mov")
         fake.add("paired.heic", id: "different")
