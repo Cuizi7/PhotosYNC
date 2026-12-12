@@ -1,5 +1,6 @@
 .DS_Store
 /work/
+/PhotoSync.xcodeproj/**/xcuserdata/
 
 # Local visual design sessions include private access keys and preview state.
 /.superpowers/brainstorm/

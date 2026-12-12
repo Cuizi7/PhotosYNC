@@ -33,7 +33,13 @@ plutil -p "$app/Contents/Info.plist"
 ls "$app/Contents/Resources"
 ```
 
-核对两个架构、LSUIElement、图库权限文案、图标、Schema.sql、SSCDLarge.mlmodelc 和 LICENSE-SSCD.txt。该命令不启动应用，也不产生可分发的签名包。旧发布流程随旧实现清理，本轮未提供发布脚本或 DMG。
+核对两个架构、LSUIElement、图库权限文案、图标、Schema.sql、SSCDLarge.mlmodelc 和 LICENSE-SSCD.txt。该命令不启动应用，也不产生可分发的签名包。
+
+## 本地打包
+
+在已提交且干净的工作区运行 [`scripts/package-release.sh`](../../scripts/package-release.sh)。脚本从同一提交的 Git 归档验收并构建，核对模型权重和随包资源，生成 ad-hoc 签名的 Universal 应用与只读 DMG。打包不安装、不启动、不公证，也不对外发布。
+
+产物、测试报告 `tests.json`、`PhotosYNC.provenance` 和 `SHA256SUMS` 位于 `outputs/releases/<版本号>/`。可在该目录运行 `shasum -a 256 -c SHA256SUMS`。已有发布目录或同版本锁会阻止打包，构建日志保留在终端输出的 `work/release-*` 目录中。
 
 ## 需要单独验证的场景
 
