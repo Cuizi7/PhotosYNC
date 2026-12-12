@@ -8,6 +8,7 @@ actor VisualEncoder {
     private let modelURL: URL
     private var compiled: URL?
     private var model: MLModel?
+    private var retryAfter = Date.distantPast
 
     init(modelURL: URL) { self.modelURL = modelURL }
 
@@ -72,6 +73,7 @@ actor VisualEncoder {
     }
 
     private func infer(_ input: MLMultiArray) throws -> [Float] {
+        guard Date() >= retryAfter else { throw MediaError.unavailable }
         #if arch(arm64)
         let options: [MLComputeUnits] = [.cpuAndNeuralEngine, .cpuAndGPU]
         #else
@@ -96,6 +98,7 @@ actor VisualEncoder {
                 return vDSP.divide(values, norm)
             } catch { model = nil }
         }
+        retryAfter = Date().addingTimeInterval(60)
         throw MediaError.unavailable
     }
 }

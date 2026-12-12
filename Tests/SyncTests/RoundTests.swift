@@ -1,0 +1,183 @@
+import XCTest
+
+final class Switch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = true
+    func on() -> Bool { lock.withLock { active } }
+    func off() { lock.withLock { active = false } }
+}
+
+final class RoundTests: XCTestCase {
+    var disk: FixtureDirectory!
+    var store: Store!
+    let fake = FakeLibrary()
+    let encoder = VisualEncoder(modelURL: Fixtures.model)
+    var source: SourceFolder!
+    var other: SourceFolder!
+
+    override func setUpWithError() throws {
+        disk = try FixtureDirectory()
+        store = try Store(at: disk.database)
+        source = SourceFolder(try disk.directory("a"))
+        other = SourceFolder(try disk.directory("b"))
+        try store.setSources([source, other])
+    }
+
+    private func round() -> SyncRound { SyncRound(store: store, library: fake, encoder: encoder) }
+
+    func testPhaseOrder() async throws {
+        try disk.put("a/x.heic", "paired.heic")
+        try disk.put("a/end.mov", "paired.mov")
+        fake.add("above.mov", id: "other")
+        var phases = [ProgressSnapshot.Stage]()
+        var earlyWrites = 0
+        let state = await round().run(sources: [source]) { snapshot in
+            if snapshot.stage != phases.last { phases.append(snapshot.stage) }
+            if snapshot.stage == .library { earlyWrites += self.fake.physicalWrites }
+        }
+        XCTAssertEqual(phases, [.library, .sources, .completion])
+        XCTAssertEqual(earlyWrites, 0)
+        XCTAssertEqual(state.phase, .complete)
+        XCTAssertEqual(fake.writes, [["x.heic", "end.mov"]])
+        XCTAssertEqual(state.imported, 2)
+        fake.items["created-0"] = nil
+        _ = await round().run(sources: [source])
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
+    func testBlockedNAS() async throws {
+        try disk.put("b/healthy.mov", "above.mov")
+        let (stream, gate) = AsyncStream<Void>.makeStream()
+        defer { gate.finish() }
+        let wrote = expectation(description: "healthy root saved")
+        fake.beforeCallback = { wrote.fulfill() }
+        let first = source.id
+        let reader = SyncRound(store: store, library: fake, encoder: encoder, listing: { folder, url in
+            if folder.id == first { for await _ in stream {} }
+            return try await folder.list(url)
+        })
+        let running = Task { await reader.run(sources: [source, other]) }
+        await fulfillment(of: [wrote], timeout: 3)
+        XCTAssertEqual(fake.writes, [["healthy.mov"]])
+        gate.finish()
+        _ = await running.value
+    }
+
+    func testTwoBusyRoots() async throws {
+        for i in 0..<12 {
+            try disk.put("a/alpha-\(i).mov", "above.mov")
+            try disk.put("b/beta-\(i).mov", "above.mov")
+        }
+        let offline = SourceFolder(disk.root.appendingPathComponent("offline"))
+        try disk.put("a/corrupt.jpg", "corrupt.heic")
+        _ = try disk.directory("b/forbidden")
+        let round = SyncRound(store: store, library: fake, encoder: encoder, listing: { source, url in
+            if url.lastPathComponent == "forbidden" { throw POSIXError(.EACCES) }
+            return try await source.list(url)
+        })
+        let result = await round.run(sources: [source, other, offline])
+        XCTAssertEqual(result.imported, 24)
+        XCTAssertEqual(result.issues.filter { $0.stage == .root }.count, 1)
+        XCTAssertEqual(result.issues.filter { $0.stage == .directory }.count, 1)
+        XCTAssertEqual(result.issues.filter { $0.stage == .read }.count, 1)
+        XCTAssertEqual(result.processed, result.discovered)
+        XCTAssertNotEqual(result.phase, .complete)
+    }
+
+    func testSameRoundDuplicate() async throws {
+        try disk.put("a/first.jpg")
+        try disk.put("a/second.jpg")
+        let first = await round().run(sources: [source])
+        XCTAssertEqual(fake.physicalWrites, 1)
+        XCTAssertEqual(first.skipped, 1)
+        XCTAssertEqual(first.imported, 1)
+        fake.items.removeAll()
+        _ = await round().run(sources: [source])
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
+    func testSkipDoesNotBecomeReceipt() async throws {
+        fake.add("plain.jpg", id: "external")
+        try disk.put("a/renamed.jpg")
+        let first = await round().run(sources: [source])
+        XCTAssertEqual(first.skipped, 1)
+        fake.items.removeAll()
+        _ = await round().run(sources: [source])
+        XCTAssertEqual(fake.writes, [["renamed.jpg"]])
+    }
+
+    func testLateDiscoveryAfterDisable() async throws {
+        let flag = Switch()
+        try disk.put("a/late.mov", "above.mov")
+        let scan = SyncRound(store: store, library: fake, encoder: encoder, allowed: flag.on) { folder, url in
+            let page = try await folder.list(url)
+            flag.off()
+            return page
+        }
+        let result = await scan.run(sources: [source])
+        XCTAssertEqual(result.phase, .paused)
+        XCTAssertEqual(fake.physicalWrites, 0)
+    }
+
+    func testPhysicalReadRemainsOccupied() async throws {
+        let timer = Switch()
+        let reads = SourceReads(clock: { timer.on() ? 0 : 31 })
+        let holder = AsyncStream<Void>.makeStream()
+        let entered = expectation(description: "operation ended")
+        let scan = SyncRound(store: store, library: fake, encoder: encoder, reads: reads, listing: { _, _ in
+            timer.off()
+            await withCheckedContinuation { (completion: CheckedContinuation<Void, Never>) in
+                Task.detached {
+                    for await _ in holder.stream {}
+                    completion.resume()
+                    entered.fulfill()
+                }
+            }
+            return DirectoryPage()
+        })
+        let result = await scan.run(sources: [source])
+        XCTAssertEqual(result.phase, .waiting)
+        XCTAssertEqual(reads.occupied, 1)
+        holder.continuation.finish()
+        await fulfillment(of: [entered], timeout: 2)
+    }
+
+    func testCrossSourcePairAndInterruptedCatalog() async throws {
+        try disk.put("a/photo.heic", "paired.heic")
+        try disk.put("b/motion.mov", "paired.mov")
+        fake.catalogFailure = SyncProblem("no permission")
+        let interrupted = await round().run(sources: [source, other])
+        XCTAssertEqual(interrupted.phase, .action)
+        XCTAssertTrue(fake.writes.isEmpty)
+        fake.catalogFailure = nil
+        _ = await round().run(sources: [source, other])
+        XCTAssertEqual(fake.items.count, 1)
+        XCTAssertTrue(fake.items.values.first?.asset.live == true)
+    }
+
+    func testModelUnavailableOnlyHoldsOrdinaryImages() async throws {
+        try disk.put("a/new.jpg")
+        try disk.put("a/x.heic", "paired.heic")
+        try disk.put("a/x.mov", "paired.mov")
+        try disk.put("b/normal.mov", "above.mov")
+        let unavailable = VisualEncoder(modelURL: disk.root.appendingPathComponent("missing.mlmodelc"))
+        let result = await SyncRound(store: store, library: fake, encoder: unavailable).run(sources: [source, other])
+        XCTAssertEqual(result.phase, .action)
+        XCTAssertTrue(fake.writes.contains(["x.heic", "x.mov"]))
+        XCTAssertTrue(fake.writes.contains(["normal.mov"]))
+        XCTAssertFalse(fake.writes.contains(["new.jpg"]))
+    }
+
+    func testExistingNativeIsNotReopenedEveryRound() async throws {
+        fake.add("paired.jpg", id: "native", paired: "paired.mov")
+        try disk.put("a/p.jpg", "paired.jpg")
+        try disk.put("a/p.mov", "paired.mov")
+        let first = await round().run(sources: [source])
+        XCTAssertEqual(first.skipped, 2)
+        fake.reads = []
+        let next = await round().run(sources: [source])
+        XCTAssertEqual(next.skipped, 2)
+        XCTAssertTrue(fake.reads.isEmpty)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+}

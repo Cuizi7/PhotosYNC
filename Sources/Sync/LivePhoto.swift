@@ -35,17 +35,23 @@ final class LivePhoto {
         }
         if let target = native.first {
             guard native.count == 1, known == nil || known?.target == target.id else { return .waiting }
+            var record = known ?? PairRecord(identity: id, target: target.id, members: [], audio: false, status: .verify)
+            if let revision = target.revision, record.revisions[target.id] == revision,
+               inputs.allSatisfy({ record.covered[$0.file.fileKey] == $0.file.stamp }) {
+                return .covered
+            }
+            if record.revisions[target.id] != target.revision { record.covered.removeAll() }
             for input in inputs {
                 try check()
                 let part: Part = input.info.kind == .photo ? .original : .motion
                 let original = try await library.resource(target, part: part)
                 try input.file.validate()
                 guard try equalBytes(Resource(input.file.url), original) else { return .waiting }
+                record.covered[input.file.fileKey] = input.file.stamp
             }
-            if known == nil {
-                try store.save(PairRecord(identity: id, target: target.id, members: [],
-                                          audio: inputs.contains(where: { $0.info.hasAudio }), status: .verify))
-            }
+            record.audio = record.audio || inputs.contains(where: { $0.info.hasAudio })
+            record.status = .verify
+            try store.save(record)
             return .covered
         }
         let kinds = Set(inputs.map(\.info.kind) + members.map(\.kind))
@@ -177,6 +183,7 @@ final class LivePhoto {
         var record = PairRecord(identity: id, target: target.id, members: victims.map(\.id),
                                 audio: motion.hasAudio, status: .verify)
         record.revisions = revisions
+        record.covered = previous?.covered ?? [:]
         if victims.isEmpty {
             record.status = singles.isEmpty ? .complete : .retained
             try store.save(record)

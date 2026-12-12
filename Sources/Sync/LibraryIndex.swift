@@ -9,6 +9,7 @@ struct Analysis {
 struct Candidate {
     let file: SourceFile
     var analysis: Analysis
+    var needsModel = false
     var info: MediaInfo { analysis.info }
 }
 
@@ -18,6 +19,7 @@ final class LibraryIndex {
     let encoder: VisualEncoder
     let budget: Int
     private(set) var modelAvailable = true
+    func modelFailed() { modelAvailable = false }
     private(set) var hasUnknownNative = false
     private(set) var groups = [String: [Asset]]()
 

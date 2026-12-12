@@ -35,6 +35,7 @@ struct PairRecord: Codable, Equatable {
     var audio: Bool
     var status: Status
     var revisions: [String: String] = [:]
+    var covered: [String: String] = [:]
     enum Status: String, Codable { case verify, complete, retained, deleted }
 }
 
