@@ -108,7 +108,7 @@ enum Media {
         if inspectMotion(seconds: duration.seconds, native: native),
            let id = try await value(.quickTimeMetadataContentIdentifier) {
             for track in try await asset.loadTracks(withMediaType: .metadata) {
-                if try containsStillFrame(asset, track) {
+                if try await containsStillFrame(asset, track) {
                     result.liveID = id
                     break
                 }
@@ -118,7 +118,7 @@ enum Media {
     }
 
     // An identifier or a track declaration alone cannot prove a Live Photo.
-    private static func containsStillFrame(_ asset: AVAsset, _ track: AVAssetTrack) throws -> Bool {
+    private static func containsStillFrame(_ asset: AVAsset, _ track: AVAssetTrack) async throws -> Bool {
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
         guard reader.canAdd(output) else { throw MediaError.invalid }
@@ -128,9 +128,9 @@ enum Media {
         defer { reader.cancelReading() }
         while let group = timed.nextTimedMetadataGroup() {
             try Task.checkCancellation()
-            if group.timeRange.start.isNumeric, group.timeRange.start >= .zero,
-               group.items.contains(where: { $0.identifier?.rawValue == "mdta/com.apple.quicktime.still-image-time" && $0.numberValue != nil }) {
-                return true
+            guard group.timeRange.start.isNumeric, group.timeRange.start >= .zero else { continue }
+            for item in group.items where item.identifier?.rawValue == "mdta/com.apple.quicktime.still-image-time" {
+                if try await item.load(.numberValue) != nil { return true }
             }
         }
         if let error = reader.error { throw error }

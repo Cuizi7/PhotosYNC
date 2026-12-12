@@ -1,0 +1,56 @@
+import XCTest
+
+final class SourceFolderTests: XCTestCase {
+    func testReadOnlyTree() async throws {
+        let disk = try FixtureDirectory()
+        let root = try disk.directory("src")
+        let actual = try disk.put("src/a.HEIC", "paired.heic")
+        try disk.put("src/b.MOV", "paired.mov")
+        for name in [".secret.jpg", "RAW.dng", "x.xmp", "a.PSD", "Example.app/real.jpg", "sub/one.jpg"] {
+            try disk.put("src/" + name)
+        }
+        let link = root.appendingPathComponent("other")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: disk.root)
+        func inventory() throws -> [String: Data] {
+            var values: [String: Data] = [:]
+            for name in try FileManager.default.subpathsOfDirectory(atPath: root.path) {
+                let url = root.appendingPathComponent(name)
+                let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+                let isFile = attrs[.type] as? FileAttributeType == .typeRegular
+                values[name + String(describing: attrs[.modificationDate])] = isFile ? try Data(contentsOf: url) : Data()
+            }
+            return values
+        }
+        let before = try inventory()
+        let source = SourceFolder(root)
+        let page = try await source.list(root)
+        XCTAssertEqual(page.files.map(\.name).sorted(), ["a.HEIC", "b.MOV"])
+        XCTAssertEqual(page.folders.map(\.lastPathComponent), ["sub"])
+        XCTAssertEqual(try inventory(), before)
+        let alias = SourceFolder(URL(fileURLWithPath: "/private" + root.path, isDirectory: true))
+        if root.path.hasPrefix("/var/") {
+            XCTAssertEqual(alias.id, source.id)
+            XCTAssertEqual(try SourceFile(folder: alias, url: actual, kind: .photo).fileKey,
+                           page.files.first { $0.name == "a.HEIC" }?.fileKey)
+        }
+        XCTAssertTrue(source.overlaps(SourceFolder(root.appendingPathComponent("sub"))))
+        XCTAssertFalse(source.overlaps(SourceFolder(disk.root.appendingPathComponent("src2"))))
+        XCTAssertThrowsError(try SourceFolder(link.appendingPathComponent("src")).check())
+        do {
+            _ = try await source.list(disk.root)
+            XCTFail("Should not enumerate outside the registered source")
+        } catch {}
+    }
+
+    func testVersionChange() throws {
+        let disk = try FixtureDirectory()
+        let file = try disk.put("data/one.jpg")
+        let original = try SourceFile(folder: SourceFolder(file.deletingLastPathComponent()), url: file, kind: .photo)
+        try original.validate()
+        try Data([1]).write(to: file)
+        XCTAssertThrowsError(try original.validate())
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: Fixtures.original("plain.jpg"))
+        XCTAssertThrowsError(try original.validate())
+    }
+}
