@@ -109,6 +109,32 @@ final class RecoveryTests: XCTestCase {
         XCTAssertThrowsError(try Store(at: disk.database))
     }
 
+    func testTimeoutHoldsPhysicalSlotAndLateSuccessSettles() async throws {
+        let disk = try FixtureDirectory()
+        let file = try input(disk)
+        let store = try Store(at: disk.database)
+        let fake = FakeLibrary()
+        let gate = AsyncStream<Void>.makeStream()
+        fake.didStart = { for await _ in gate.stream {} }
+        let writer = LibraryWriter(store, fake, timeout: .milliseconds(50))
+        let fallback = Task { try await Task.sleep(for: .seconds(1)); gate.continuation.finish() }
+        let result = try await writer.submit(create(file))
+        XCTAssertEqual(result, .unknown)
+        XCTAssertNil(try store.success(file))
+        let other = LibraryWriter(store, fake)
+        let unavailable = try await other.submit(create(file))
+        XCTAssertEqual(unavailable, .unknown)
+        XCTAssertEqual(fake.physicalWrites, 1)
+        gate.continuation.finish()
+        fallback.cancel()
+        for _ in 0..<100 {
+            if try store.success(file) != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(try store.success(file), "created-0")
+        XCTAssertTrue(try other.reconcile([]))
+    }
+
     func testProcessInterruption() throws {
         let key = "PHOTOSYNC_TEST_CRASH_DB"
         if let path = ProcessInfo.processInfo.environment[key] {

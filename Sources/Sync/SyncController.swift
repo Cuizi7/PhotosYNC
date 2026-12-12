@@ -26,18 +26,20 @@ final class SyncController: ObservableObject {
 
 
     private var permit: RunPermit?
-    private var timer: Task<Void, Never>?
+    private(set) var timer: Task<Void, Never>?
     private var due = Date.distantPast
     private let probes: SourceReads
+    private let automatic: Bool
     static let budgets = [512, 1024, 2048, 4096, 8192].map { $0 << 20 }
 
     init(store: Store, log: SyncLog? = nil, now: @escaping () -> Date = Date.init,
-         reads: SourceReads = SourceReads(), run: @escaping Run) throws {
+         reads: SourceReads = SourceReads(), automatic: Bool = true, run: @escaping Run) throws {
         self.store = store
         self.log = log
         self.now = now
         self.run = run
         self.probes = reads
+        self.automatic = automatic
         sources = try store.sources()
         if let raw = try store.setting("budget"), let value = Int(raw), Self.budgets.contains(value) {
             budget = value
@@ -134,7 +136,7 @@ final class SyncController: ObservableObject {
     }
 
     private func schedule() {
-        guard !paused else { return }
+        guard automatic, !paused else { return }
         if due <= now() { due = now().addingTimeInterval(1800) }
         let offline = snapshot.issues.filter { $0.stage == .root }.map(\.path)
         let delay = min(due.timeIntervalSince(now()), offline.isEmpty ? 1800 : 60)

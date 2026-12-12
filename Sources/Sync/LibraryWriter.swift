@@ -52,7 +52,7 @@ extension Store {
                     try save(pair)
                 }
             case .removal(var pair):
-                pair.status = .complete
+                if pair.status != .retained { pair.status = .complete }
                 try save(pair)
                 if let sample = try setting("catalogIDs") {
                     let retained = Set(sample.components(separatedBy: "\n")).subtracting(pair.members)
@@ -67,16 +67,20 @@ extension Store {
 final class LibraryWriter {
     let store: Store
     let library: PhotoLibrary
-    private let lock = NSLock()
-    private var active = false
+    let reads: SourceReads
+    private let timeout: Duration
 
-    init(_ store: Store, _ library: PhotoLibrary) {
+    init(_ store: Store, _ library: PhotoLibrary, reads: SourceReads = SourceReads(), timeout: Duration = .seconds(60)) {
         self.store = store
         self.library = library
+        self.reads = reads
+        self.timeout = timeout
     }
 
     func create(_ upload: Import, allowed: @escaping () -> Bool) async throws -> Asset {
-        for file in upload.files { try file.validate() }
+        for file in upload.files {
+            try await reads.perform(file.sourceID) { try file.validate() }
+        }
         switch try await submit(.create(upload), allowed: allowed) {
         case .unknown: throw SyncInterrupted.uncertain
         case .rejected(let message): throw SyncProblem(message)
@@ -87,38 +91,69 @@ final class LibraryWriter {
     }
 
     func submit(_ change: Change, allowed: @escaping () -> Bool = { true }) async throws -> Outcome {
-        let admitted = lock.withLock {
-            guard !active else { return false }
-            active = true
-            return true
-        }
-        guard admitted else { return .unknown }
-        defer { lock.withLock { active = false } }
         guard allowed(), !Task.isCancelled else { throw CancellationError() }
-        guard try store.pending() == nil else { return .unknown }
-        try store.begin(change)
-        let outcome = await library.perform(change, allowed: allowed, bind: store.bind)
-        // Cancellation cannot invalidate a completed external side effect.
-        switch outcome {
-        case .saved(let id):
-            try store.confirm(Intent(change), id: id)
-        case .rejected:
-            try store.execute("DELETE FROM pending")
-        case .unknown: break
+        guard store.acquireWrite() else { return .unknown }
+        do {
+            guard try store.pending() == nil else {
+                store.releaseWrite()
+                return .unknown
+            }
+            try store.begin(change)
+        } catch {
+            store.releaseWrite()
+            throw error
         }
-        return outcome
+
+        // Only the caller times out. The physical task still owns its resources,
+        // store and exclusive writer until PhotoKit actually finishes.
+        return try await withCheckedThrowingContinuation { continuation in
+            let reply = Reply(continuation)
+            let timer = Task.detached { [timeout] in
+                try await Task.sleep(for: timeout)
+                reply.send(.success(.unknown))
+            }
+            Task.detached { [store, library] in
+                let outcome = await library.perform(change, allowed: { reply.waiting && allowed() }, bind: store.bind)
+                let result = Result {
+                    switch outcome {
+                    case .saved(let id): try store.confirm(Intent(change), id: id)
+                    case .rejected: try store.execute("DELETE FROM pending")
+                    case .unknown: break
+                    }
+                    return outcome
+                }
+                timer.cancel()
+                store.releaseWrite()
+                reply.send(result)
+            }
+        }
     }
 
     func reconcile(_ assets: [Asset]) throws -> Bool {
-        try lock.withLock {
-            guard !active else { return false }
-            guard let (intent, placeholder) = try store.pending() else { return true }
-            guard case let .create(_, kind, pair) = intent, let placeholder,
-                  assets.contains(where: { $0.id == placeholder && $0.kind == kind && $0.live == (pair != nil) }) else {
-                return false
+        guard store.acquireWrite() else { return false }
+        defer { store.releaseWrite() }
+        guard let (intent, placeholder) = try store.pending() else { return true }
+        guard case let .create(_, kind, pair) = intent, let placeholder,
+              assets.contains(where: { $0.id == placeholder && $0.kind == kind && $0.live == (pair != nil) }) else {
+            return false
+        }
+        try store.confirm(intent, id: placeholder)
+        return true
+    }
+
+    private final class Reply: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Outcome, Error>?
+        var waiting: Bool { lock.withLock { continuation != nil } }
+        init(_ continuation: CheckedContinuation<Outcome, Error>) { self.continuation = continuation }
+
+        func send(_ result: Result<Outcome, Error>) {
+            let receiver = lock.withLock {
+                let receiver = continuation
+                continuation = nil
+                return receiver
             }
-            try store.confirm(intent, id: placeholder)
-            return true
+            receiver?.resume(with: result)
         }
     }
 }

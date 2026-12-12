@@ -11,12 +11,10 @@ final class DesktopSession: ObservableObject {
     @Published var notice: String?
     private var settings: NSWindow?
     private var observers = [NSObjectProtocol]()
-    private let scratch: URL?
 
-    private init(controller: SyncController, scratch: URL? = nil) {
+    private init(controller: SyncController, demo: Bool = false) {
         self.controller = controller
-        self.scratch = scratch
-        demo = scratch != nil
+        self.demo = demo
         if demo {
             access = .authorized
         } else {
@@ -33,24 +31,25 @@ final class DesktopSession: ObservableObject {
 
     deinit {
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
-        if let scratch { try? FileManager.default.removeItem(at: scratch) }
     }
 
     static func open(arguments: [String], production: () throws -> DesktopSession) throws -> DesktopSession {
         guard arguments.contains("--demo") else { return try production() }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let store = try Store(at: root.appendingPathComponent("demo.sqlite"))
+        let store = try Store(at: root.appendingPathComponent("demo.sqlite")) {
+            try? FileManager.default.removeItem(at: root)
+        }
         let paths = ["/Volumes/Home/Photos/MobileBackup/Camera", "/Volumes/Archive/家庭照片与视频/旅行/相机备份",
                      "/Volumes/Home/Scans/Film"]
         try store.setSources(paths.map { SourceFolder(URL(fileURLWithPath: $0, isDirectory: true)) })
-        let controller = try SyncController(store: store) { _, _, _, _ in
+        let controller = try SyncController(store: store, automatic: false) { _, _, _, _ in
             ProgressSnapshot(total: 98_761, checked: 3_420, retryCount: 2, issues: [
                 Issue(stage: .root, path: paths[1], reason: "网络目录暂时不可用"),
                 Issue(stage: .read, path: paths[2] + "/2024/11/Scan_0128.tiff", reason: "读取文件失败")
             ])
         }
-        return DesktopSession(controller: controller, scratch: root)
+        return DesktopSession(controller: controller, demo: true)
     }
 
     static func production() throws -> DesktopSession {

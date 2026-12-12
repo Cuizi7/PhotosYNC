@@ -14,7 +14,10 @@ final class FakeLibrary: PhotoLibrary {
     var reads = [(id: String, part: Part)]()
     var denied = [String: Set<Part>]()
     var playback = true
+    var sharedIDs: Set<String> = []
+    func canRetire(_ asset: Asset) async throws -> Bool { !sharedIDs.contains(asset.id) }
     var catalogFailure: Error?
+    var readFailure: Error?
     var didStart: (() async -> Void)?
     var writes = [[String]]()
     var deletedIDs = [String]()
@@ -41,6 +44,7 @@ final class FakeLibrary: PhotoLibrary {
     func resource(_ asset: Asset, part: Part) async throws -> Resource {
         reads.append((asset.id, part))
         onRead?(asset.id, part)
+        if let readFailure { throw readFailure }
         guard let item = items[asset.id], asset == item.asset, let file = item.files[part],
               denied[asset.id]?.contains(part) != true else { throw SyncProblem("unavailable") }
         return Resource(file)
@@ -52,15 +56,18 @@ final class FakeLibrary: PhotoLibrary {
         guard allowed() else { return .rejected("stopped") }
         if case let .remove(old, target, _) = change,
            !(old + [target]).allSatisfy({ items[$0.id]?.asset == $0 }) { return .rejected("stale") }
+        if case let .remove(old, _, _) = change, old.contains(where: { sharedIDs.contains($0.id) }) {
+            return .rejected("shared")
+        }
         currentWrites += 1
         maximumConcurrentWrites = max(currentWrites, maximumConcurrentWrites)
         defer { currentWrites -= 1 }
-        await didStart?()
         switch change {
         case .create(let upload):
             let id = "created-\(writes.count)"
             do { try bind(id) } catch { return .unknown }
             writes.append([upload.photo?.name, upload.video?.name].compactMap { $0 })
+            await didStart?()
             if let result { return result }
             let primary = (upload.photo ?? upload.video)!
             let live = upload.photo != nil && upload.video != nil
@@ -73,6 +80,7 @@ final class FakeLibrary: PhotoLibrary {
             return .saved(id)
         case .remove(let old, _, _):
             writes.append(old.map(\.id))
+            await didStart?()
             if let result { return result }
             for asset in old {
                 items[asset.id] = nil

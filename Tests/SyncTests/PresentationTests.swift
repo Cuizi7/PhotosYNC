@@ -55,6 +55,7 @@ final class PresentationTests: XCTestCase {
         await demo.controller.active?.value
         XCTAssertEqual(attempts, 0)
         XCTAssertTrue(demo.demo)
+        XCTAssertNil(demo.controller.timer, "Demo must not schedule probing example network paths")
         XCTAssertEqual(demo.controller.snapshot.checked, 3420)
         let menu = StatusMenu(session: demo)
         let settings = SettingsView(session: demo)
@@ -65,6 +66,20 @@ final class PresentationTests: XCTestCase {
             try render(menu, name: "menu", theme: theme, width: 354)
             try render(settings, name: "settings", theme: theme, width: 550)
         }
+    }
+
+    func testDemoFilesRemainUntilLastStoreUserFinishes() async throws {
+        var session: DesktopSession? = try DesktopSession.open(arguments: ["--demo"]) {
+            throw SyncProblem("must stay isolated")
+        }
+        let controller = try XCTUnwrap(session?.controller)
+        await controller.active?.value
+        var name: String?
+        try controller.store.execute("PRAGMA database_list") { row in name = row.text(2) }
+        session = nil
+        let path = try XCTUnwrap(name)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        XCTAssertEqual(try controller.store.sources().count, 3)
     }
 
     private func render<V: View>(_ view: V, name: String, theme: ColorScheme, width: CGFloat) throws {

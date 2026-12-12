@@ -110,6 +110,45 @@ final class LivePhotoTests: XCTestCase {
         XCTAssertEqual(fake.items.count, 5)
     }
 
+    func testSharedOrSyncedTargetDoesNotAuthorizeLocalDeletion() async throws {
+        fake.add("paired.jpg", id: "shared", paired: "paired.mov")
+        fake.items["shared"]?.asset.protected = true
+        fake.add("paired.mov", id: "local")
+        let summary = try await session().finish([])
+        XCTAssertEqual(summary.retired, 0)
+        XCTAssertNotNil(fake.items["local"])
+        XCTAssertTrue(fake.deletedIDs.isEmpty)
+    }
+
+    func testMissingHalfIsNotAnError() async throws {
+        fake.add("paired.mov", id: "orphan")
+        let summary = try await session().finish([])
+        XCTAssertEqual(summary.issues, [])
+        XCTAssertEqual(fake.physicalWrites, 0)
+    }
+
+    func testSecondUnidentifiedNativePreventsDeletion() async throws {
+        fake.add("paired.jpg", id: "known", paired: "paired.mov")
+        fake.add("paired.heic", id: "unknown", paired: "paired.mov")
+        fake.denied["unknown"] = [.original]
+        fake.add("paired.mov", id: "local")
+        _ = try await session().finish([])
+        XCTAssertTrue(fake.deletedIDs.isEmpty)
+    }
+
+    func testProtectedSiblingDoesNotBlockVerifiedOldAsset() async throws {
+        fake.add("paired.jpg", id: "native", paired: "paired.mov")
+        fake.add("paired.jpg", id: "shared")
+        fake.add("paired.mov", id: "local")
+        fake.sharedIDs.insert("shared")
+        _ = try await session().finish([])
+        XCTAssertEqual(fake.deletedIDs, ["local"])
+        XCTAssertNotNil(fake.items["shared"])
+        let reads = fake.reads.count
+        _ = try await session().finish([])
+        XCTAssertEqual(fake.reads.count, reads)
+    }
+
     func testOnlyGallerySinglesAndVerifiedDualResource() async throws {
         fake.add("paired.jpg", id: "still")
         fake.add("paired.mov", id: "movie")

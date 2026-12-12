@@ -89,6 +89,7 @@ final class ControllerTests: XCTestCase {
         XCTAssertEqual(fake.items.count, 1)
         XCTAssertEqual(fake.deletedIDs.count, 2)
         try controller.setBudget(512 << 20)
+        await controller.active?.value
         let fresh = try SyncController(store: store, run: controller.run)
         XCTAssertEqual(fresh.budget, 512 << 20)
     }

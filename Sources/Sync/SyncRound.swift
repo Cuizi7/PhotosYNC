@@ -21,7 +21,7 @@ final class SyncRound {
         self.allowed = allowed
         index = LibraryIndex(store, library, encoder, budget: budget)
         index.allowed = allowed
-        writer = LibraryWriter(store, library)
+        writer = LibraryWriter(store, library, reads: reads)
     }
 
 
@@ -156,6 +156,7 @@ final class SyncRound {
         }
 
         var saved = [Candidate]()
+        progress.issues += try await index.prepareVideos(ordinary)
         let matches = index.duplicates(ordinary)
         for (input, duplicate) in zip(ordinary, matches) {
             try check()
@@ -181,7 +182,7 @@ final class SyncRound {
     }
 
     private func handle(_ error: Error, file: SourceFile) throws {
-        if error is SyncInterrupted || error is StorageError || error is CancellationError { throw error }
+        if error is SyncInterrupted || error is StorageError || error is CancellationError || error is LibraryUnavailable { throw error }
         progress.issues.append(Issue(stage: .write, path: file.fileKey, reason: error.localizedDescription))
     }
 

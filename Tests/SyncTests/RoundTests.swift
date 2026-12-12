@@ -191,4 +191,52 @@ final class RoundTests: XCTestCase {
         XCTAssertEqual(changed.phase, .action)
         XCTAssertTrue(fake.writes.isEmpty)
     }
+
+    func testRevocationDuringIndexStopsAllSubmissions() async throws {
+        fake.add("paired.jpg", id: "library")
+        fake.readFailure = LibraryUnavailable(errorDescription: "授权已撤销")
+        try disk.put("a/camera.mov", "above.mov")
+        let result = await round().run(sources: [source])
+        XCTAssertEqual(result.phase, .action)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testLongMoviesCompareMetadataWhenNamesCollide() async throws {
+        fake.add("above.mov", id: "long")
+        fake.items["long"]?.asset.duration = 11
+        _ = await round().run(sources: [source])
+        XCTAssertTrue(fake.reads.isEmpty)
+        try disk.put("a/above.mov", "above.mov")
+        _ = await round().run(sources: [source])
+        XCTAssertEqual(fake.reads.map(\.id), ["long"])
+        XCTAssertTrue(fake.writes.isEmpty)
+        _ = await round().run(sources: [source])
+        XCTAssertEqual(fake.reads.count, 1)
+    }
+
+    func testSubmissionCannotBypassBlockedSourceAfterDiscovery() async throws {
+        let url = try disk.put("a/original.mov", "above.mov")
+        let discovered = try await source.list(source.root)
+        let input = try XCTUnwrap(discovered.files.first)
+        let reads = SourceReads()
+        let held = AsyncStream<Void>.makeStream()
+        let blocked = expectation(description: "physical read held after discovery")
+        let root = source.id
+        let operation = Task {
+            try await reads.perform(root) {
+                blocked.fulfill()
+                for await _ in held.stream {}
+            }
+        }
+        await fulfillment(of: [blocked], timeout: 2)
+        let scan = SyncRound(store: store, library: fake, encoder: encoder, reads: reads)
+        let request = Import(files: [input], video: Resource(url))
+        _ = try? await scan.writer.create(request, allowed: { true })
+        XCTAssertTrue(fake.writes.isEmpty)
+        XCTAssertEqual(reads.occupied, 1)
+        held.continuation.finish()
+        _ = try await operation.value
+        _ = try await scan.writer.create(request, allowed: { true })
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
 }

@@ -22,6 +22,18 @@ private extension URL {
     // arbitrary user links, even if the destination appears to be in scope.
     var sourceURL: URL {
         let path = self.path
+        let data = "/System/Volumes/Data"
+        if path.hasPrefix(data + "/") {
+            let local = String(path.dropFirst(data.count))
+            if let component = local.split(separator: "/").first {
+                let base = "/" + component
+                var a = stat(), b = stat()
+                if lstat(String(base), &a) == 0, lstat(data + base, &b) == 0,
+                   a.st_mode & S_IFMT == S_IFDIR, a.st_dev == b.st_dev, a.st_ino == b.st_ino {
+                    return URL(fileURLWithPath: local, isDirectory: hasDirectoryPath)
+                }
+            }
+        }
         for alias in ["/var", "/tmp"] where path == alias || path.hasPrefix(alias + "/") {
             if (try? FileManager.default.destinationOfSymbolicLink(atPath: alias)) == "private" + alias {
                 return URL(fileURLWithPath: "/private" + path, isDirectory: hasDirectoryPath)

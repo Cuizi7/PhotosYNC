@@ -32,6 +32,8 @@ final class LibraryIndex {
 
     private var photos = PhotoMatrix()
     private var videos = [String: [MediaInfo]]()
+    private var longVideos = [String: [Asset]]()
+    private var identified = Set<String>()
     private(set) var assets = [String: Asset]()
     private(set) var missing = Set<String>()
     var allowed: () -> Bool = { true }
@@ -46,13 +48,17 @@ final class LibraryIndex {
             var needs = [Part]()
             for part in asset.edited && asset.kind == .photo ? [Part.original, .edit] : [.original] {
                 let cache = try store.cached(asset.key, part: part, version: asset.revision)
-                if let analysis = cache.complete(for: asset.kind) {
-                    add(asset, analysis, part: part)
-                } else if asset.kind == .video && asset.duration > 10 && !asset.live && cache.previous == nil {
-                    videos[asset.name, default: []].append(MediaInfo(kind: .video))
-                } else {
-                    needs.append(part)
+                // A missing result never hides the other successful result.
+                if cache.visualReady, let fp = cache.previous { photos.append(fp) }
+                if let info = cache.info, info.kind == asset.kind {
+                    if part == .original { rememberIdentity(asset, info) }
+                    if asset.kind == .video { videos[asset.name, default: []].append(info) }
+                    if asset.kind == .video || cache.visualReady { continue }
+                } else if asset.kind == .video && asset.duration > 10 && !asset.live {
+                    longVideos[asset.name, default: []].append(asset)
+                    continue
                 }
+                needs.append(part)
             }
             if needs.isEmpty { status.checked += 1 } else { pending.append((asset, needs)) }
         }
@@ -65,11 +71,12 @@ final class LibraryIndex {
                     try await analyze(asset, part)
                 } catch is CancellationError { throw CancellationError() }
                 catch let error as StorageError { throw error }
+                catch let error as LibraryUnavailable { throw error }
                 catch {
                     failed = true
                     if part == .original {
                         missing.insert(asset.id)
-                        if asset.live && !groups.values.contains(where: { $0.contains(asset) }) { hasUnknownNative = true }
+                        if asset.live && !identified.contains(asset.id) { hasUnknownNative = true }
                         if asset.kind == .video { videos[asset.name, default: []].append(MediaInfo(kind: .video)) }
                     }
                     if status.issues.count < 100 {
@@ -102,10 +109,7 @@ final class LibraryIndex {
 
     private func analyze(_ asset: Asset, _ part: Part) async throws {
         let cached = try store.cached(asset.key, part: part, version: asset.revision)
-        if cached.limitedAt >= budget, let info = cached.info {
-            if part == .original { rememberIdentity(asset, info) }
-            throw MediaError.overBudget
-        }
+        if cached.limitedAt >= budget, cached.info != nil { throw MediaError.overBudget }
         let file = try await library.resource(asset, part: part)
         defer { withExtendedLifetime(file) {} }
         try check()
@@ -117,15 +121,15 @@ final class LibraryIndex {
         }
         try check()
         guard try await library.lookup(asset.id) == asset else { throw SyncProblem("图库资源已变化") }
-        if cached.info == nil { try store.saveInfo(info, key: asset.key, part: part, version: asset.revision) }
-        if part == .original { rememberIdentity(asset, info) }
+        if cached.info == nil {
+            try store.saveInfo(info, key: asset.key, part: part, version: asset.revision)
+            if part == .original { rememberIdentity(asset, info) }
+        }
         if asset.kind == .video {
             videos[asset.name, default: []].append(info)
             return
         }
-        if cached.visualReady {
-            if let previous = cached.previous { photos.append(previous) }
-        } else {
+        if !cached.visualReady {
             let fp: Fingerprint?
             do { fp = try await fingerprint(file.url, previous: cached.previous) }
             catch MediaError.overBudget {
@@ -150,6 +154,7 @@ final class LibraryIndex {
 
     private func rememberIdentity(_ asset: Asset, _ info: MediaInfo) {
         if let identity = info.liveID {
+            identified.insert(asset.id)
             groups[identity, default: []].append(asset)
         } else if asset.live {
             hasUnknownNative = true
@@ -163,6 +168,24 @@ final class LibraryIndex {
     }
 
     func members(of identity: String) -> [Asset] { groups[identity] ?? [] }
+
+    // Long videos skip Live Photo discovery, not the same-name metadata test.
+    func prepareVideos(_ inputs: [Candidate]) async throws -> [Issue] {
+        var failures = [Issue]()
+        for item in inputs where item.info.kind == .video {
+            let name = item.file.name
+            for asset in longVideos.removeValue(forKey: name) ?? [] {
+                try check()
+                do { try await analyze(asset, .original) }
+                catch {
+                    if error is StorageError || error is LibraryUnavailable || error is CancellationError { throw error }
+                    videos[name, default: []].append(MediaInfo(kind: .video))
+                    failures.append(Issue(stage: .library, path: name, reason: error.localizedDescription))
+                }
+            }
+        }
+        return failures
+    }
 
     func include(_ asset: Asset, analysis: Analysis) {
         guard assets.updateValue(asset, forKey: asset.id) == nil else { return }
@@ -203,10 +226,6 @@ struct CachedAnalysis {
     var previous: Fingerprint?
     var limitedAt = 0
 
-    func complete(for kind: MediaKind) -> Analysis? {
-        guard let info, info.kind == kind, kind == .video || visualReady else { return nil }
-        return Analysis(info: info, print: previous)
-    }
 }
 
 extension Store {

@@ -100,4 +100,27 @@ final class IndexTests: XCTestCase {
         XCTAssertEqual(larger.retryCount, 0)
         XCTAssertEqual(fake.reads.count, 2)
     }
+
+    func testKnownLiveIdentitySurvivesMissingVectorAndOfflineResource() async throws {
+        let asset = fake.add("paired.heic", id: "still", paired: "paired.mov")
+        let info = MediaInfo(kind: .photo, liveID: "exact")
+        try store.saveInfo(info, key: asset.key, part: .original, version: asset.revision)
+        fake.denied[asset.id] = [.original]
+        let (index, state) = try await refresh()
+        XCTAssertEqual(state.retryCount, 1)
+        XCTAssertFalse(index.hasUnknownNative)
+        XCTAssertEqual(index.members(of: "exact").map(\.id), [asset.id])
+    }
+
+    func testVisualSuccessRemainsUsableWhileIdentityReadFails() async throws {
+        let asset = fake.add("plain.jpg", id: "visual")
+        let file = try disk.put("copy.jpg")
+        let candidate = try SourceFile(folder: SourceFolder(disk.root), url: file, kind: .photo)
+        let fp = Fingerprint(width: 16, height: 16, vector: [1] + Array(repeating: 0, count: 1023), digest: Data([1]))
+        try store.savePrint(fp, key: asset.key, part: .original, version: "1")
+        fake.denied[asset.id] = [.original]
+        let (index, _) = try await refresh()
+        let same = Candidate(file: candidate, analysis: Analysis(info: MediaInfo(kind: .photo), print: fp))
+        XCTAssertEqual(index.duplicates([same]), [true])
+    }
 }

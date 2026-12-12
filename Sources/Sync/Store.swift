@@ -11,10 +11,24 @@ struct StorageError: LocalizedError {
 final class Store: @unchecked Sendable {
     private let db: OpaquePointer
     private let ownership: Int32
+    private let onClose: () -> Void
     private let lock = NSRecursiveLock()
     private var statements: [String: OpaquePointer] = [:]
+    private var writing = false
 
-    init(at url: URL) throws {
+    // Multiple rounds can share a Store while an old PhotoKit callback is late.
+    func acquireWrite() -> Bool {
+        lock.withLock {
+            guard !writing else { return false }
+            writing = true
+            return true
+        }
+    }
+
+    func releaseWrite() { lock.withLock { writing = false } }
+
+    init(at url: URL, onClose: @escaping () -> Void = {}) throws {
+        self.onClose = onClose
         let fd = open(url.path + ".lock", O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK, 0o600)
         guard fd >= 0 else { throw StorageError("不能独占同步记录，请检查目录权限或退出其他实例") }
         var connection: OpaquePointer?
@@ -44,6 +58,7 @@ final class Store: @unchecked Sendable {
         statements.values.forEach { sqlite3_finalize($0) }
         sqlite3_close(db)
         close(ownership)
+        onClose()
     }
 
     enum Value {

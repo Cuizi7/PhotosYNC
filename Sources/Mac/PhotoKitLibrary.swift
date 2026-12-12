@@ -7,9 +7,9 @@ final class PhotoKitLibrary: PhotoLibrary {
 
     private func checkAccess() throws {
         guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else {
-            throw SyncProblem("需要完整的照片访问权限")
+            throw LibraryUnavailable(errorDescription: "需要完整的照片访问权限")
         }
-        if let error = library.unavailabilityReason { throw error }
+        if let error = library.unavailabilityReason { throw LibraryUnavailable(errorDescription: error.localizedDescription) }
     }
 
     private var fetchOptions: PHFetchOptions {
@@ -62,7 +62,7 @@ final class PhotoKitLibrary: PhotoLibrary {
         return Asset(id: asset.localIdentifier, name: main.map { filename(resources[$0]) } ?? "",
                      kind: kind, revision: revision, live: live, edited: asset.hasAdjustments,
                      duration: asset.duration, protected: asset.sourceType != .typeUserLibrary || asset.burstIdentifier != nil,
-                     extraMotion: !live && roles.contains(.pairedVideo))
+                     extraMotion: !live && roles.contains(.pairedVideo), inUserLibrary: asset.sourceType == .typeUserLibrary)
     }
 
     private func filename(_ resource: PHAssetResource) -> String {
@@ -91,7 +91,16 @@ final class PhotoKitLibrary: PhotoLibrary {
         }
         let resource = resources[i]
         let request = try Download(name: filename(resource), space: space)
-        let file = try await request.read(resource)
+        let file: Resource
+        do {
+            file = try await request.read(resource)
+        } catch {
+            try checkAccess()
+            if let e = error as? PHPhotosError, e.code == .accessUserDenied || e.code == .accessRestricted {
+                throw LibraryUnavailable(errorDescription: e.localizedDescription)
+            }
+            throw error
+        }
         try checkAccess()
         _ = try current(asset)
         return file
@@ -139,7 +148,8 @@ final class PhotoKitLibrary: PhotoLibrary {
     }
 
     static func safe(_ asset: Asset, roles: [PHAssetResourceType], shared: Bool) -> Bool {
-        guard !asset.live, !asset.edited, !asset.protected, !shared, asset.revision != nil else { return false }
+        guard asset.inUserLibrary, !asset.live, !asset.edited, !asset.protected, !shared,
+              asset.revision != nil else { return false }
         if asset.extraMotion {
             return asset.kind == .photo && roles.count == 2 && roles.contains(.photo) && roles.contains(.pairedVideo)
         }
@@ -151,19 +161,30 @@ final class PhotoKitLibrary: PhotoLibrary {
         return (0..<result.count).map { result.object(at: $0) }
     }
 
+    private func deletable(_ value: Asset) throws -> PHAsset? {
+        let asset = try current(value)
+        let roles = PHAssetResource.assetResources(for: asset).map(\.type)
+        let shared = albums(asset).contains { $0.assetCollectionSubtype == .albumCloudShared }
+        guard Self.safe(value, roles: roles, shared: shared), asset.canPerform(.delete) else { return nil }
+        return asset
+    }
+
+    func canRetire(_ asset: Asset) async throws -> Bool {
+        try checkAccess()
+        return try deletable(asset) != nil
+    }
+
     private func victims(_ old: [Asset], keeping target: Asset, pair: PairRecord) throws -> [PHAsset] {
         let saved = try current(target)
         let roles = PHAssetResource.assetResources(for: saved).map(\.type)
-        guard target.id == pair.target, target.revision != nil, saved.mediaSubtypes.contains(.photoLive),
+        guard target.id == pair.target, target.revision != nil, target.inUserLibrary, !target.protected,
+              saved.sourceType == .typeUserLibrary, saved.mediaSubtypes.contains(.photoLive),
               Self.select(.original, for: .photo, in: roles) != nil,
               Self.select(.motion, for: .photo, in: roles) != nil,
               !old.isEmpty, Set(old.map(\.id)) == Set(pair.members), Set(pair.members).count == old.count,
               !pair.members.contains(target.id) else { throw SyncProblem("实况照片或待清理范围已变化") }
         return try old.map { value in
-            let asset = try current(value)
-            let roles = PHAssetResource.assetResources(for: asset).map(\.type)
-            let shared = albums(asset).contains { $0.assetCollectionSubtype == .albumCloudShared }
-            guard Self.safe(value, roles: roles, shared: shared), asset.canPerform(.delete) else {
+            guard let asset = try deletable(value) else {
                 throw SyncProblem("保留含额外内容、共享关系或受保护的旧项")
             }
             return asset

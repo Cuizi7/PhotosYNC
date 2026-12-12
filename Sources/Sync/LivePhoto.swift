@@ -34,7 +34,8 @@ final class LivePhoto {
             return .covered // Respect a prior external deletion.
         }
         if let target = native.first {
-            guard native.count == 1, known == nil || known?.target == target.id else { return .waiting }
+            guard !index.hasUnknownNative, native.count == 1, target.inUserLibrary, !target.protected,
+                  known == nil || known?.target == target.id else { return .waiting }
             var record = known ?? PairRecord(identity: id, target: target.id, members: [], audio: false, status: .verify)
             if let revision = target.revision, record.revisions[target.id] == revision,
                inputs.allSatisfy({ record.covered[$0.file.fileKey] == $0.file.stamp }) {
@@ -45,8 +46,7 @@ final class LivePhoto {
                 try check()
                 let part: Part = input.info.kind == .photo ? .original : .motion
                 let original = try await library.resource(target, part: part)
-                try input.file.validate()
-                guard try equalBytes(Resource(input.file.url), original) else { return .waiting }
+                guard try await matches(input.file, original) else { return .waiting }
                 record.covered[input.file.fileKey] = input.file.stamp
             }
             record.audio = record.audio || inputs.contains(where: { $0.info.hasAudio })
@@ -74,12 +74,12 @@ final class LivePhoto {
             let sources = waiting[identity] ?? []
             do {
                 var record = try store.pair(identity)
-                if let previous = record {
+                if var previous = record {
                     if previous.status == .deleted { continue }
                     if index.assets[previous.target] == nil ||
                        (previous.status == .verify && previous.members.contains { index.assets[$0] == nil }) {
-                        record?.status = .deleted
-                        try store.save(record!)
+                        previous.status = .deleted
+                        try store.save(previous)
                         continue
                     }
                 }
@@ -90,13 +90,16 @@ final class LivePhoto {
                     result.imported += sources.count
                     record = try store.pair(identity)
                 }
-                guard !singles.isEmpty || record?.status == .verify else { continue }
                 let targets = index.members(of: identity).filter(\.live)
-                guard targets.count == 1, let target = targets.first, record == nil || record?.target == target.id else {
+                if targets.isEmpty && record == nil { continue }
+                guard !singles.isEmpty || record?.status == .verify else { continue }
+                guard !index.hasUnknownNative, targets.count == 1, let target = targets.first,
+                      target.inUserLibrary, !target.protected, record == nil || record?.target == target.id else {
                     throw SyncProblem("无法确认唯一的完整实况照片")
                 }
                 result.retired += try await verify(identity, target, singles, record)
             } catch let error as SyncInterrupted { throw error }
+            catch let error as LibraryUnavailable { throw error }
             catch let error as StorageError { throw error }
             catch is CancellationError { throw CancellationError() }
             catch {
@@ -112,28 +115,34 @@ final class LivePhoto {
         if !allowed() { throw CancellationError() }
     }
 
-    private func component(_ id: String, kind: MediaKind, inputs: [Candidate], old: [Asset]) async throws -> Resource {
+    private func matches(_ file: SourceFile, _ original: Resource) async throws -> Bool {
+        try await writer.reads.perform(file.sourceID) { [allowed] in
+            try file.validate()
+            let same = try Self.equalBytes(Resource(file.url), original, allowed: allowed)
+            try file.validate()
+            return same
+        }
+    }
+
+    private func component(kind: MediaKind, inputs: [Candidate], old: [Asset]) async throws -> (Resource, MediaInfo) {
         try check()
         let files = inputs.filter { $0.info.kind == kind }
         let originals = old.filter { $0.kind == kind }
         guard files.count <= 1, originals.count <= 1 else { throw SyncProblem("同一实况照片存在多个版本") }
-        if let file = files.first?.file { try file.validate() }
         if let asset = originals.first {
             let resource = try await library.resource(asset, part: .original)
-            if let input = files.first, try !equalBytes(Resource(input.file.url), resource) {
+            if let input = files.first, try await !matches(input.file, resource) {
                 throw SyncProblem("来源和图库的同一配对资源内容不同")
             }
-            return resource
+            return (resource, try await Media.inspect(resource.url, kind: kind, native: true))
         }
         guard let file = files.first else { throw SyncProblem("配对缺少原件") }
-        return Resource(file.file.url)
+        return (Resource(file.file.url), file.info)
     }
 
     private func create(_ id: String, _ inputs: [Candidate], _ old: [Asset]) async throws {
-        let photo = try await component(id, kind: .photo, inputs: inputs, old: old)
-        let video = try await component(id, kind: .video, inputs: inputs, old: old)
-        let still = try await Media.inspect(photo.url, kind: .photo)
-        let motion = try await Media.inspect(video.url, kind: .video, native: true)
+        let (photo, still) = try await component(kind: .photo, inputs: inputs, old: old)
+        let (video, motion) = try await component(kind: .video, inputs: inputs, old: old)
         guard still.liveID == id, motion.liveID == id else { throw SyncProblem("配对资源的标识已变化") }
         try check()
         let upload = Import(files: inputs.map(\.file), photo: photo, video: video, previous: old,
@@ -171,11 +180,13 @@ final class LivePhoto {
         var victims: [Asset] = []
         for single in singles where !single.protected && !single.edited && single.revision != nil {
             try check()
+            guard try await library.canRetire(single) else { continue }
+            try check()
             let original = try await library.resource(single, part: .original)
-            guard try equalBytes(original, single.kind == .photo ? photo : video) else { continue }
+            guard try Self.equalBytes(original, single.kind == .photo ? photo : video, allowed: allowed) else { continue }
             if single.extraMotion {
                 let extra = try await library.resource(single, part: .motion)
-                guard try equalBytes(extra, video) else { continue }
+                guard try Self.equalBytes(extra, video, allowed: allowed) else { continue }
             }
             victims.append(single)
         }
@@ -189,6 +200,10 @@ final class LivePhoto {
             try store.save(record)
             return 0
         }
+        if victims.count != singles.count {
+            record.status = .retained
+            for asset in victims { record.revisions[asset.id] = nil }
+        }
         for asset in victims + [target] {
             guard try await library.lookup(asset.id) == asset else { throw SyncProblem("清理前资源已变化") }
         }
@@ -201,14 +216,14 @@ final class LivePhoto {
         }
     }
 
-    private func equalBytes(_ left: Resource, _ right: Resource) throws -> Bool {
+    private static func equalBytes(_ left: Resource, _ right: Resource, allowed: () -> Bool) throws -> Bool {
         defer { withExtendedLifetime((left, right)) {} }
         let first = try FileHandle(forReadingFrom: left.url)
         defer { try? first.close() }
         let second = try FileHandle(forReadingFrom: right.url)
         defer { try? second.close() }
         while true {
-            try check()
+            guard allowed(), !Task.isCancelled else { throw CancellationError() }
             let a = try first.read(upToCount: 1 << 20)
             let b = try second.read(upToCount: 1 << 20)
             if a != b { return false }

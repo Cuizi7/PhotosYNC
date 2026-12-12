@@ -53,4 +53,15 @@ final class SourceFolderTests: XCTestCase {
         try FileManager.default.createSymbolicLink(at: file, withDestinationURL: Fixtures.original("plain.jpg"))
         XCTAssertThrowsError(try original.validate())
     }
+
+    func testDataVolumeAliasSharesSourceIdentity() throws {
+        var a = stat(), b = stat()
+        let data = "/System/Volumes/Data/Users"
+        guard lstat("/Users", &a) == 0, lstat(data, &b) == 0,
+              a.st_dev == b.st_dev && a.st_ino == b.st_ino else { return }
+        let first = SourceFolder(URL(fileURLWithPath: "/Users/PhotosYNC-Test", isDirectory: true))
+        let alias = SourceFolder(URL(fileURLWithPath: data + "/PhotosYNC-Test", isDirectory: true))
+        XCTAssertEqual(first.id, alias.id)
+        XCTAssertTrue(first.overlaps(alias))
+    }
 }

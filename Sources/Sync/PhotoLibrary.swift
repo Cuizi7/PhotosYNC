@@ -1,5 +1,9 @@
 import Foundation
 
+struct LibraryUnavailable: LocalizedError {
+    let errorDescription: String?
+}
+
 enum Part: String, Codable { case original, edit, motion }
 
 struct Asset: Identifiable, Hashable, Codable {
@@ -12,6 +16,7 @@ struct Asset: Identifiable, Hashable, Codable {
     var duration: Double = 0
     var protected = false
     var extraMotion = false
+    var inUserLibrary = true
 }
 
 final class Resource {
@@ -64,6 +69,7 @@ protocol PhotoLibrary: AnyObject {
     func lookup(_ id: String) async throws -> Asset?
     func resource(_ asset: Asset, part: Part) async throws -> Resource
     func playable(_ asset: Asset) async throws -> Bool
+    func canRetire(_ asset: Asset) async throws -> Bool
     func perform(_ change: Change, allowed: @escaping () -> Bool,
                  bind: @escaping (String) throws -> Void) async -> Outcome
 }
