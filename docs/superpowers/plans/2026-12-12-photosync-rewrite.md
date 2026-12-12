@@ -58,7 +58,7 @@ run_photosync_tests() {
 
 每项先补最小可编译接口，写测试，确认预期的行为断言失败。编译错误、测试未被发现、缺少权重或环境失败都不能当作有效失败。实现后同一命令须通过且执行数量大于零。提交时只暂存该任务文件，执行 `git diff --cached --check` 并核对 `git diff --cached --stat`。任何任务都不合并、推送、安装或发布。
 
-### 任务 1 · 从清空后的代码库验证媒体分析
+### Task 1 · 从清空后的代码库验证媒体分析
 
 **文件**　重建 `PhotoSync.xcodeproj/project.pbxproj`、`PhotoSync.xcodeproj/xcshareddata/xcschemes/PhotoSync.xcscheme`。在 `Sources/Sync/` 新建 `Media.swift`、`VisualEncoder.swift`、`Matching.swift`。测试用 `MediaTests.swift`。
 
@@ -86,7 +86,7 @@ XCTAssertFalse(Matching.covers(shortByOnePixel, source: source))
 - [ ] 重跑 MediaTests，逐例核对内容标签与导入动作，无跳过。
 - [ ] 提交 `git commit -m "feat: inspect original media and compare visual content"`。
 
-### 任务 2 · 只读目录和稳定的文件身份
+### Task 2 · 只读目录和稳定的文件身份
 
 **文件**　`Sources/Sync/SourceFolder.swift`、`Tests/SyncTests/SourceFolderTests.swift`、`Tests/SyncTests/FixtureDirectory.swift`。
 
@@ -106,7 +106,7 @@ XCTAssertThrowsError(try changedFile.validate())
 - [ ] 重跑 SourceFolderTests，确认实际文件未变化。
 - [ ] 提交 `git commit -m "feat: enumerate read-only folders with stable file identities"`。
 
-### 任务 3 · 唯一写入入口与可恢复记录
+### Task 3 · 唯一写入入口与可恢复记录
 
 **文件**　`Sources/Sync/` 下的 `Store.swift`、`Schema.sql`、`PhotoLibrary.swift`、`LibraryWriter.swift`。测试用 `FakeLibrary.swift`、`RecoveryTests.swift`。
 
@@ -130,7 +130,7 @@ XCTAssertEqual(readded.id, original.id)
 - [ ] 重跑 RecoveryTests，核对每个中断点的物理请求数及落库结果。
 - [ ] 提交 `git commit -m "feat: serialize Photos writes and recover confirmed results"`。
 
-### 任务 4 · 先建立图库索引，变化时只更新受影响的资产
+### Task 4 · 先建立图库索引，变化时只更新受影响的资产
 
 **文件**　`Sources/Sync/LibraryIndex.swift`、`Sources/Sync/Progress.swift`、`Tests/SyncTests/IndexTests.swift`、`Tests/SyncTests/ScaleTests.swift`。
 
@@ -155,7 +155,7 @@ XCTAssertEqual(changed.reanalyzedIDs, ["changed"])
 - [ ] 重跑 IndexTests 与 ScaleTests，确认无变化时没有逐项回写。
 - [ ] 提交 `git commit -m "feat: resume gallery analysis and reuse unchanged results"`。
 
-### 任务 5 · 先验证完整 Live Photo，再清理旧单项
+### Task 5 · 先验证完整 Live Photo，再清理旧单项
 
 **文件**　`Sources/Sync/LivePhoto.swift`、`Tests/SyncTests/LivePhotoTests.swift`。
 
@@ -180,7 +180,7 @@ XCTAssertTrue(unknownIdentity.pendingPairIDs.contains("pair"))
 - [ ] 重跑 LivePhotoTests 和 RecoveryTests，对照模拟图库实际收到的增删集合。
 - [ ] 提交 `git commit -m "feat: complete Live Photos and remove only verified originals"`。
 
-### 任务 6 · 贯通三个阶段，慢来源不拖住健康来源
+### Task 6 · 贯通三个阶段，慢来源不拖住健康来源
 
 **文件**　`Sources/Sync/SyncRound.swift`、`Sources/Sync/SourceScan.swift`、`Tests/SyncTests/RoundTests.swift`。
 
@@ -204,7 +204,7 @@ XCTAssertEqual(offline.fileErrorCount, 0)
 - [ ] 重跑 RoundTests，并运行 `run_photosync_tests` 验证整条模拟图库路径。
 - [ ] 提交 `git commit -m "feat: run one fair incremental sync round"`。
 
-### 任务 7 · 接入系统照片图库
+### Task 7 · 接入系统照片图库
 
 **文件**　`Sources/Mac/PhotoKitLibrary.swift`、`Tests/SyncTests/PhotoKitTests.swift`。
 
@@ -226,7 +226,7 @@ XCTAssertTrue(revoked.submittedIDs.isEmpty)
 - [ ] 重跑 PhotoKitTests、LivePhotoTests、RecoveryTests。只把适配规则和模拟回调记为通过，实际系统行为单列。
 - [ ] 提交 `git commit -m "feat: connect PhotoKit originals and guarded mutations"`。
 
-### 任务 8 · 定时、暂停、离线恢复与诊断
+### Task 8 · 定时、暂停、离线恢复与诊断
 
 **文件**　`Sources/Sync/SyncController.swift`、`Sources/Sync/SyncLog.swift`、`Tests/SyncTests/ControllerTests.swift`。
 
@@ -249,7 +249,7 @@ XCTAssertEqual(idle.catalogReads, 0)
 - [ ] 重跑 ControllerTests 和 RoundTests，确认慢来源恢复不影响另一来源。
 - [ ] 提交 `git commit -m "feat: schedule batch sync and expose progress and recovery"`。
 
-### 任务 9 · 原生菜单、设置和整体验收
+### Task 9 · 原生菜单、设置和整体验收
 
 **文件**　`Sources/Mac/PhotosYNCApp.swift`、`Sources/Mac/StatusMenu.swift`、`Sources/Mac/SettingsView.swift`、`Tests/SyncTests/PresentationTests.swift`。完成任务 1 的应用目标和资源成员。重写 `README.md`、`docs/README.md`、`docs/testing/README.md`、`docs/live-photo.md`，同步保留素材的说明与实际入口。
 
