@@ -164,7 +164,7 @@ final class SyncRound {
                 continue
             }
             if duplicate || saved.contains(where: { input.matches($0) }) {
-                try skip([input], reason: "疑似重复")
+                try skip([input], reason: file.kind == .photo ? "视觉匹配且尺寸覆盖" : "同名视频且无明确冲突")
                 continue
             }
             do {
@@ -187,6 +187,7 @@ final class SyncRound {
     private func skip(_ group: [Candidate], reason: String) throws {
         for item in group { try store.record(item.file, skipped: reason) }
         progress.skipped += group.count
+        progress.decisions[reason, default: 0] += group.count
     }
 }
 

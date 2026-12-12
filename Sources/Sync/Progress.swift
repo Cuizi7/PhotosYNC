@@ -27,6 +27,7 @@ struct ProgressSnapshot: Equatable {
     var retired = 0
     var message: String?
     var issues: [Issue] = []
+    var decisions: [String: Int] = [:]
     var fraction: Double? {
         guard let total, total > 0 else { return nil }
         return Double(checked) / Double(total)
