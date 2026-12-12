@@ -1,0 +1,220 @@
+import SwiftUI
+
+extension ProgressSnapshot {
+    var activity: String {
+        if let message { return message }
+        switch stage {
+        case .library:
+            guard let total else { return "正在读取图库" }
+            let format = IntegerFormatStyle<Int>.number.locale(Locale(identifier: "zh_CN"))
+            return "正在建立图库索引 · 已检查 \(checked.formatted(format)) / \(total.formatted(format)) 项"
+        case .sources: return "已处理 \(processed) 项 · 已发现 \(discovered) 项"
+        case .completion: return "正在补齐和核对 Live Photo"
+        case .idle:
+            if phase == .paused { return "已完成的结果会保留" }
+            if phase == .waiting { return "部分项目需要重试，已保留同步进度" }
+            return "本轮已处理 \(processed) 项"
+        }
+    }
+
+    func sourceStatus(_ path: String) -> String? {
+        if issues.contains(where: { $0.stage == .root && $0.path == path }) { return "来源目录不可用，等待恢复" }
+        let related = issues.filter { $0.path.hasPrefix(path + "/") }
+        if related.contains(where: { $0.stage == .directory }) { return "部分子目录不可用" }
+        let files = Set(related.filter { $0.stage == .read || $0.stage == .write }.map(\.path))
+        return files.isEmpty ? nil : "\(files.count) 项文件问题"
+    }
+}
+
+extension ProgressSnapshot.Phase {
+    var symbol: String {
+        switch self {
+        case .preparing: return "photo.stack"
+        case .syncing: return "arrow.triangle.2.circlepath"
+        case .paused: return "pause.fill"
+        case .action: return "exclamationmark"
+        case .waiting: return "hourglass"
+        case .complete: return "checkmark"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .waiting, .action: return .orange
+        case .complete: return .green
+        case .paused: return .secondary
+        default: return .accentColor
+        }
+    }
+}
+
+// A monochrome ribbon and a punched-out mark remain legible when AppKit
+// tints the status item on a light, dark or selected menu bar.
+struct StatusIcon: View {
+    @ObservedObject var session: DesktopSession
+    @ObservedObject var controller: SyncController
+
+    var body: some View {
+        let phase = session.access == .authorized ? controller.snapshot.phase : .action
+        let glyph = controller.sources.isEmpty && phase == .action && session.access == .authorized ? "plus" : phase.symbol
+        Image(nsImage: Self.ribbon(glyph)).accessibilityLabel("PhotosYNC · \(phase.rawValue)")
+    }
+
+    static func ribbon(_ symbol: String) -> NSImage {
+        let image = NSImage(size: NSSize(width: 19, height: 20), flipped: false) { _ in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            context.setFillColor(NSColor.black.cgColor)
+            context.saveGState()
+            context.translateBy(x: 1, y: 3)
+            context.rotate(by: .pi / 12)
+            for y in [0.0, 10.2] {
+                context.addPath(CGPath(roundedRect: CGRect(x: 0, y: y, width: 13.3, height: 4.5),
+                                       cornerWidth: 1.5, cornerHeight: 1.5, transform: nil))
+                context.fillPath()
+            }
+            context.restoreGState()
+            context.saveGState()
+            context.translateBy(x: 1.6, y: 10.8)
+            context.rotate(by: -.pi / 13)
+            context.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: 14, height: 4.3),
+                                   cornerWidth: 1.8, cornerHeight: 1.8, transform: nil))
+            context.fillPath()
+            context.restoreGState()
+            context.setBlendMode(.clear)
+            context.fillEllipse(in: CGRect(x: 5.2, y: -1.1, width: 15, height: 13.8))
+            context.setBlendMode(.normal)
+            context.addPath(CGPath(roundedRect: CGRect(x: 6.4, y: 0.4, width: 12.4, height: 11.2),
+                                   cornerWidth: 3.6, cornerHeight: 3.6, transform: nil))
+            context.fillPath()
+            let mark = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 9, weight: .bold))
+            mark?.draw(in: CGRect(x: 8.2, y: 1.7, width: 8.8, height: 8.6),
+                       from: .zero, operation: .destinationOut, fraction: 1)
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+}
+
+struct SummaryView: View {
+    let state: ProgressSnapshot
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: state.phase.symbol)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(state.phase.color)
+                    .frame(width: 32, height: 32)
+                    .background(state.phase.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(state.phase.rawValue).font(.headline)
+                    Text(state.activity).font(.callout).foregroundStyle(.secondary)
+                        .monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            if state.stage == .library, let fraction = state.fraction {
+                ProgressView(value: fraction).progressViewStyle(.linear).tint(state.phase.color)
+            } else if state.stage != .idle && state.phase != .paused {
+                ProgressView().progressViewStyle(.linear).controlSize(.small)
+            }
+            if state.stage == .library && state.retryCount > 0 {
+                Text("\(state.retryCount) 项待重试").foregroundStyle(.secondary).font(.caption)
+            }
+            if state.stage != .library && state.discovered > 0 {
+                HStack {
+                    Text("已导入 \(state.imported)")
+                    Spacer()
+                    Text("跳过 \(state.skipped)")
+                    Spacer()
+                    Text("已清理 \(state.retired)")
+                }.font(.callout).monospacedDigit().foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct SourceLabel: View {
+    let folder: SourceFolder
+    let state: ProgressSnapshot
+
+    var body: some View {
+        let issue = folder.enabled ? state.sourceStatus(folder.id) : nil
+        HStack(spacing: 10) {
+            Image(systemName: issue == nil ? "folder.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(issue == nil ? Color.accentColor : Color.orange).frame(width: 18)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(folder.id).lineLimit(1).truncationMode(.middle).help(folder.id)
+                if let issue { Text(issue).font(.caption).foregroundStyle(.secondary) }
+                if !folder.enabled { Text("已停用").font(.caption).foregroundStyle(.secondary) }
+            }
+        }.opacity(folder.enabled ? 1 : 0.6)
+    }
+}
+
+struct AccessView: View {
+    @ObservedObject var session: DesktopSession
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("连接系统照片图库", systemImage: "photo.on.rectangle.angled").font(.headline)
+            Text("新版会重新建立索引。启用首个来源后，将补齐实况照片，并在核对原件后自动清理已被替代的单项。部分标题等信息可能丢失。")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Button(session.access == .notDetermined ? "授权访问照片…" : "打开照片隐私设置…") {
+                session.authorize()
+            }.buttonStyle(.borderedProminent)
+        }
+    }
+}
+
+struct StatusMenu: View {
+    @ObservedObject var session: DesktopSession
+    @ObservedObject var controller: SyncController
+
+    init(session: DesktopSession) {
+        self.session = session
+        controller = session.controller
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("PhotosYNC").font(.system(size: 14, weight: .semibold))
+                if session.demo { Text("演示").font(.caption).foregroundStyle(.secondary) }
+                Spacer()
+                Button { session.showSettings() } label: { Image(systemName: "gearshape") }
+                    .help("设置").accessibilityLabel("设置")
+            }.buttonStyle(.plain)
+            if session.access == .authorized {
+                SummaryView(state: controller.snapshot)
+                if !controller.sources.isEmpty {
+                    Divider()
+                    ForEach(controller.sources.prefix(3)) { source in
+                        SourceLabel(folder: source, state: controller.snapshot)
+                    }
+                }
+                if controller.sources.count > 3 || !controller.snapshot.issues.isEmpty {
+                    Button("查看所有来源和问题…") { session.showSettings() }.buttonStyle(.link)
+                }
+                HStack {
+                    Button("立即扫描") { controller.request(.manual) }
+                        .disabled(controller.paused).buttonStyle(.borderedProminent)
+                    Button(controller.paused ? "继续" : "暂停") {
+                        if controller.paused { controller.resume() } else { controller.pause() }
+                    }
+                    Spacer()
+                    Button("设置…") { session.showSettings() }
+                }
+            } else { AccessView(session: session) }
+            Divider()
+            HStack {
+                Button("打开日志") { session.revealLog() }.disabled(session.demo)
+                Spacer()
+                Button("退出 PhotosYNC") { NSApp.terminate(nil) }.keyboardShortcut("q")
+            }.buttonStyle(.plain).font(.callout).foregroundStyle(.secondary)
+        }
+        .padding(17).frame(width: 354, alignment: .leading)
+        .background(.regularMaterial)
+        .onAppear { session.refreshSystemState() }
+    }
+}

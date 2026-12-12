@@ -35,6 +35,7 @@ final class SyncRound {
             try check()
             let catalog = try await library.catalog()
             try check()
+            try store.checkContinuity(catalog)
             guard try writer.reconcile(catalog) else { throw SyncInterrupted.uncertain }
             try await index.refresh(catalog) { snapshot in
                 self.progress = snapshot

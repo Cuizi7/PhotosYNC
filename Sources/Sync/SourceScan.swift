@@ -94,10 +94,15 @@ final class SourceScan {
                             if prior.visualReady {
                                 input.analysis.print = prior.previous
                             } else {
+                                if prior.limitedAt >= budget { throw MediaError.overBudget }
                                 do {
                                     input.analysis.print = try await encoder.encode(file.url, budget: budget, previous: prior.previous)
                                 } catch MediaError.unavailable {
                                     input.needsModel = true
+                                } catch MediaError.overBudget {
+                                    try check()
+                                    try store.noteLimit(budget, key: file.fileKey, part: .original, version: file.stamp)
+                                    throw MediaError.overBudget
                                 }
                             }
                         }

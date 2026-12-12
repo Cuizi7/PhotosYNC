@@ -54,6 +54,10 @@ extension Store {
             case .removal(var pair):
                 pair.status = .complete
                 try save(pair)
+                if let sample = try setting("catalogIDs") {
+                    let retained = Set(sample.components(separatedBy: "\n")).subtracting(pair.members)
+                    try set("catalogIDs", retained.union([pair.target]).prefix(16).joined(separator: "\n"))
+                }
             }
             try execute("DELETE FROM pending")
         }

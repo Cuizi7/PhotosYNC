@@ -180,4 +180,15 @@ final class RoundTests: XCTestCase {
         XCTAssertTrue(fake.reads.isEmpty)
         XCTAssertTrue(fake.writes.isEmpty)
     }
+
+    func testDisjointCatalogRequiresReviewBeforeAnyWrite() async throws {
+        for n in 0..<8 { fake.add("above.mov", id: "anchor-\(n)") }
+        _ = await round().run(sources: [source])
+        fake.items.removeAll()
+        fake.add("above.mov", id: "unrelated")
+        try disk.put("a/new-video.mov", "above.mov")
+        let changed = await round().run(sources: [source])
+        XCTAssertEqual(changed.phase, .action)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
 }

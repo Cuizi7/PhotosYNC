@@ -101,10 +101,14 @@ final class LibraryIndex {
     }
 
     private func analyze(_ asset: Asset, _ part: Part) async throws {
+        let cached = try store.cached(asset.key, part: part, version: asset.revision)
+        if cached.limitedAt >= budget, let info = cached.info {
+            if part == .original { rememberIdentity(asset, info) }
+            throw MediaError.overBudget
+        }
         let file = try await library.resource(asset, part: part)
         defer { withExtendedLifetime(file) {} }
         try check()
-        let cached = try store.cached(asset.key, part: part, version: asset.revision)
         let info: MediaInfo
         if let known = cached.info {
             info = known
@@ -122,7 +126,12 @@ final class LibraryIndex {
         if cached.visualReady {
             if let previous = cached.previous { photos.append(previous) }
         } else {
-            let fp = try await fingerprint(file.url, previous: cached.previous)
+            let fp: Fingerprint?
+            do { fp = try await fingerprint(file.url, previous: cached.previous) }
+            catch MediaError.overBudget {
+                try store.noteLimit(budget, key: asset.key, part: part, version: asset.revision)
+                throw MediaError.overBudget
+            }
             try check()
             guard try await library.lookup(asset.id) == asset else { throw SyncProblem("图库资源已变化") }
             try store.savePrint(fp, key: asset.key, part: part, version: asset.revision)
@@ -192,6 +201,7 @@ struct CachedAnalysis {
     var info: MediaInfo?
     var visualReady = false
     var previous: Fingerprint?
+    var limitedAt = 0
 
     func complete(for kind: MediaKind) -> Analysis? {
         guard let info, info.kind == kind, kind == .video || visualReady else { return nil }
@@ -207,7 +217,9 @@ extension Store {
             WHERE key=? AND representation=? AND rule='sscd320-v1'
             """, [.text(key), .text(part.rawValue)]) { row in
             let current = version != nil && version == row.text(1)
-            if row.text(0) == "info" {
+            if row.text(0) == "limit" {
+                if current { result.limitedAt = row.int(3) }
+            } else if row.text(0) == "info" {
                 if current { result.info = try JSONDecoder().decode(MediaInfo.self, from: row.data(2) ?? Data()) }
             } else {
                 result.visualReady = current
@@ -234,6 +246,11 @@ extension Store {
             fp.map { .blob($0.vector.withUnsafeBytes { Data($0) }) } ?? .null,
             .integer(fp?.width ?? 0), .integer(fp?.height ?? 0), fp.map { .blob($0.digest) } ?? .null
         ])
+    }
+
+    func noteLimit(_ bytes: Int, key: String, part: Part, version: String?) throws {
+        try execute("INSERT OR REPLACE INTO analysis VALUES(?,?,'limit',?,'sscd320-v1',NULL,?,NULL,NULL)",
+                    [.text(key), .text(part.rawValue), version.map(Value.text) ?? .null, .integer(bytes)])
     }
 
     func forEachImport(_ body: (String, String, String) throws -> Void) throws {

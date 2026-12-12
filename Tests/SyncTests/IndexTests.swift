@@ -85,4 +85,19 @@ final class IndexTests: XCTestCase {
         XCTAssertGreaterThan(state.retryCount, 0)
         XCTAssertEqual(fake.reads.map(\.id), ["second"])
     }
+
+    func testDecodeLimitPersistsWithoutSuppressingIdentity() async throws {
+        fake.add("paired.jpg", id: "large")
+        for _ in 0..<2 {
+            let index = LibraryIndex(store, fake, encoder, budget: 1)
+            var result = ProgressSnapshot()
+            try await index.refresh(fake.catalog()) { result = $0 }
+            XCTAssertEqual(index.members(of: "11111111-2222-3333-4444-555555555555").count, 1)
+            XCTAssertEqual(result.retryCount, 1)
+        }
+        XCTAssertEqual(fake.reads.count, 1)
+        let (_, larger) = try await refresh()
+        XCTAssertEqual(larger.retryCount, 0)
+        XCTAssertEqual(fake.reads.count, 2)
+    }
 }
