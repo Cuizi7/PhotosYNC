@@ -1,0 +1,278 @@
+import Foundation
+import Accelerate
+
+struct Analysis {
+    let info: MediaInfo
+    var print: Fingerprint?
+}
+
+struct Candidate {
+    let file: SourceFile
+    var analysis: Analysis
+    var info: MediaInfo { analysis.info }
+}
+
+final class LibraryIndex {
+    let store: Store
+    let library: PhotoLibrary
+    let encoder: VisualEncoder
+    let budget: Int
+    private(set) var modelAvailable = true
+    private(set) var hasUnknownNative = false
+    private(set) var groups = [String: [Asset]]()
+
+    init(_ store: Store, _ library: PhotoLibrary, _ encoder: VisualEncoder, budget: Int = 2 << 30) {
+        self.store = store
+        self.library = library
+        self.encoder = encoder
+        self.budget = budget
+    }
+
+    private var photos = PhotoMatrix()
+    private var videos = [String: [MediaInfo]]()
+    private(set) var assets = [String: Asset]()
+    private(set) var missing = Set<String>()
+    var allowed: () -> Bool = { true }
+
+    func refresh(_ catalog: [Asset], report: (ProgressSnapshot) -> Void) async throws {
+        var pending = [(Asset, [Part])]()
+        var status = ProgressSnapshot()
+        status.total = catalog.count
+        for asset in catalog {
+            try check()
+            assets[asset.id] = asset
+            var needs = [Part]()
+            for part in asset.edited && asset.kind == .photo ? [Part.original, .edit] : [.original] {
+                let cache = try store.cached(asset.key, part: part, version: asset.revision)
+                if let analysis = cache.complete(for: asset.kind) {
+                    add(asset, analysis, part: part)
+                } else if asset.kind == .video && asset.duration > 10 && !asset.live && cache.previous == nil {
+                    videos[asset.name, default: []].append(MediaInfo(kind: .video))
+                } else {
+                    needs.append(part)
+                }
+            }
+            if needs.isEmpty { status.checked += 1 } else { pending.append((asset, needs)) }
+        }
+        if !pending.isEmpty { report(status) }
+        for (asset, parts) in pending {
+            try check()
+            var failed = false
+            for part in parts {
+                do {
+                    try await analyze(asset, part)
+                } catch is CancellationError { throw CancellationError() }
+                catch let error as StorageError { throw error }
+                catch {
+                    failed = true
+                    if part == .original {
+                        missing.insert(asset.id)
+                        if asset.live && !groups.values.contains(where: { $0.contains(asset) }) { hasUnknownNative = true }
+                        if asset.kind == .video { videos[asset.name, default: []].append(MediaInfo(kind: .video)) }
+                    }
+                    if status.issues.count < 100 {
+                        status.issues.append(Issue(stage: .library, path: asset.name.isEmpty ? asset.id : asset.name,
+                                                   reason: error.localizedDescription))
+                    }
+                }
+            }
+            if failed { status.retryCount += 1 }
+            status.checked += 1
+            report(status)
+        }
+        // Past imports remain duplicate candidates even after the user removes
+        // a target. Do not count a cached skip as a successful import.
+        let visible = Set(assets.keys)
+        try store.forEachImport { path, version, id in
+            guard !visible.contains(id) || missing.contains(id) else { return }
+            let cached = try store.cached(path, part: .original, version: version)
+            if let fp = cached.previous, cached.visualReady { photos.append(fp) }
+            if let info = cached.info, info.kind == .video {
+                videos[URL(fileURLWithPath: path).lastPathComponent, default: []].append(info)
+            }
+        }
+    }
+
+    private func check() throws {
+        try Task.checkCancellation()
+        if !allowed() { throw CancellationError() }
+    }
+
+    private func analyze(_ asset: Asset, _ part: Part) async throws {
+        let file = try await library.resource(asset, part: part)
+        defer { withExtendedLifetime(file) {} }
+        try check()
+        let cached = try store.cached(asset.key, part: part, version: asset.revision)
+        let info: MediaInfo
+        if let known = cached.info {
+            info = known
+        } else {
+            info = try await Media.inspect(file.url, kind: asset.kind, native: asset.live)
+        }
+        try check()
+        guard try await library.lookup(asset.id) == asset else { throw SyncProblem("图库资源已变化") }
+        if cached.info == nil { try store.saveInfo(info, key: asset.key, part: part, version: asset.revision) }
+        if part == .original { rememberIdentity(asset, info) }
+        if asset.kind == .video {
+            videos[asset.name, default: []].append(info)
+            return
+        }
+        if cached.visualReady {
+            if let previous = cached.previous { photos.append(previous) }
+        } else {
+            let fp = try await fingerprint(file.url, previous: cached.previous)
+            try check()
+            guard try await library.lookup(asset.id) == asset else { throw SyncProblem("图库资源已变化") }
+            try store.savePrint(fp, key: asset.key, part: part, version: asset.revision)
+            if let fp { photos.append(fp) }
+        }
+    }
+
+    func fingerprint(_ url: URL, previous: Fingerprint?) async throws -> Fingerprint? {
+        guard modelAvailable else { throw MediaError.unavailable }
+        do { return try await encoder.encode(url, budget: budget, previous: previous) }
+        catch MediaError.unavailable {
+            modelAvailable = false
+            throw MediaError.unavailable
+        }
+    }
+
+    private func rememberIdentity(_ asset: Asset, _ info: MediaInfo) {
+        if let identity = info.liveID {
+            groups[identity, default: []].append(asset)
+        } else if asset.live {
+            hasUnknownNative = true
+        }
+    }
+
+    private func add(_ asset: Asset, _ analysis: Analysis, part: Part) {
+        if let fp = analysis.print { photos.append(fp) }
+        if asset.kind == .video { videos[asset.name, default: []].append(analysis.info) }
+        if part == .original { rememberIdentity(asset, analysis.info) }
+    }
+
+    func members(of identity: String) -> [Asset] { groups[identity] ?? [] }
+
+    func include(_ asset: Asset, analysis: Analysis) {
+        guard assets.updateValue(asset, forKey: asset.id) == nil else { return }
+        add(asset, analysis, part: .original)
+    }
+
+    func duplicates(_ inputs: [Candidate]) -> [Bool] {
+        var result = inputs.map { item in
+            item.info.kind == .video && videos[item.file.name, default: []].contains {
+                Matching.sameVideo($0, item.info)
+            }
+        }
+        let indices = inputs.indices.filter { inputs[$0].analysis.print?.vector.count == 1024 }
+        for offset in stride(from: 0, to: indices.count, by: 8) {
+            let batch = indices.dropFirst(offset).prefix(8)
+            let matches = photos.search(batch.compactMap { inputs[$0].analysis.print })
+            for (index, found) in zip(batch, matches) { result[index] = found }
+        }
+        return result
+    }
+}
+
+extension Asset {
+    var key: String { "asset:" + id }
+}
+
+struct CachedAnalysis {
+    var info: MediaInfo?
+    var visualReady = false
+    var previous: Fingerprint?
+
+    func complete(for kind: MediaKind) -> Analysis? {
+        guard let info, info.kind == kind, kind == .video || visualReady else { return nil }
+        return Analysis(info: info, print: previous)
+    }
+}
+
+extension Store {
+    func cached(_ key: String, part: Part, version: String?) throws -> CachedAnalysis {
+        var result = CachedAnalysis()
+        try execute("""
+            SELECT kind,revision,payload,width,height,digest FROM analysis
+            WHERE key=? AND representation=? AND rule='sscd320-v1'
+            """, [.text(key), .text(part.rawValue)]) { row in
+            let current = version != nil && version == row.text(1)
+            if row.text(0) == "info" {
+                if current { result.info = try JSONDecoder().decode(MediaInfo.self, from: row.data(2) ?? Data()) }
+            } else {
+                result.visualReady = current
+                if let data = row.data(2) {
+                    guard data.count == 4096 else { throw StorageError("无效的视觉索引") }
+                    result.previous = Fingerprint(width: row.int(3), height: row.int(4),
+                                                 vector: data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) },
+                                                 digest: row.data(5) ?? Data())
+                }
+            }
+        }
+        return result
+    }
+
+    func saveInfo(_ info: MediaInfo, key: String, part: Part, version: String?) throws {
+        try execute("INSERT OR REPLACE INTO analysis VALUES(?,?,'info',?,'sscd320-v1',?,NULL,NULL,NULL)", [
+            .text(key), .text(part.rawValue), version.map(Value.text) ?? .null, .blob(try JSONEncoder().encode(info))
+        ])
+    }
+
+    func savePrint(_ fp: Fingerprint?, key: String, part: Part, version: String?) throws {
+        try execute("INSERT OR REPLACE INTO analysis VALUES(?,?,'vector',?,'sscd320-v1',?,?,?,?)", [
+            .text(key), .text(part.rawValue), version.map(Value.text) ?? .null,
+            fp.map { .blob($0.vector.withUnsafeBytes { Data($0) }) } ?? .null,
+            .integer(fp?.width ?? 0), .integer(fp?.height ?? 0), fp.map { .blob($0.digest) } ?? .null
+        ])
+    }
+
+    func forEachImport(_ body: (String, String, String) throws -> Void) throws {
+        try execute("SELECT sourceID,relativePath,successStamp,successID FROM files WHERE successID IS NOT NULL") { row in
+            let path = URL(fileURLWithPath: row.text(0)!, isDirectory: true).appendingPathComponent(row.text(1)!).path
+            try body(path, row.text(2)!, row.text(3)!)
+        }
+    }
+}
+
+private final class PhotoMatrix {
+    private final class Block {
+        var values: [Float] = []
+        var sizes: [(short: Int, long: Int)] = []
+        init() { values.reserveCapacity(2048 * 1024) }
+    }
+    private var blocks = [Block]()
+
+    func append(_ fp: Fingerprint) {
+        guard fp.vector.count == 1024 else { return }
+        if blocks.isEmpty || blocks.last?.sizes.count == 2048 { blocks.append(Block()) }
+        let block = blocks[blocks.count - 1]
+        block.values.append(contentsOf: fp.vector)
+        block.sizes.append((min(fp.width, fp.height), max(fp.width, fp.height)))
+    }
+
+    // Each score must pass both dimension checks on that same reference.
+    func search(_ queries: [Fingerprint]) -> [Bool] {
+        var columns = [Float](repeating: 0, count: queries.count * 1024)
+        vDSP_mtrans(queries.flatMap(\.vector), 1, &columns, 1, 1024, vDSP_Length(queries.count))
+        var matches = queries.map { _ in false }
+        var scores = [Float](repeating: 0, count: queries.count * 2048)
+        for block in blocks {
+            let count = block.sizes.count
+            vDSP_mmul(block.values, 1, columns, 1, &scores, 1,
+                      vDSP_Length(count), vDSP_Length(queries.count), 1024)
+            for i in queries.indices where !matches[i] {
+                let query = queries[i]
+                let short = min(query.width, query.height), long = max(query.width, query.height)
+                guard short > 0 else { continue }
+                for j in 0..<count where scores[j * queries.count + i] >= 0.98 {
+                    if block.sizes[j].short >= short, block.sizes[j].long >= long {
+                        matches[i] = true
+                        break
+                    }
+                }
+            }
+            if !matches.contains(false) { break }
+        }
+        return matches
+    }
+}
