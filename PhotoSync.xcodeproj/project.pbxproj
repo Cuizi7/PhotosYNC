@@ -12,6 +12,7 @@
 		AAAAAAAAAAAAAAAAAAAAAA22 = {isa = PBXFileSystemSynchronizedRootGroup; path = "Tests/SyncTests"; sourceTree = "<group>"; };
 		AAAAAAAAAAAAAAAAAAAAAA23 = {isa = PBXFileReference; lastKnownFileType = folder.mlpackage; path = "Sources/PhotoSyncCore/Resources/AdvancedDedup/SSCDLarge.mlpackage"; sourceTree = "<group>"; };
 		AAAAAAAAAAAAAAAAAAAAAA26 = {isa = PBXBuildFile; fileRef = AAAAAAAAAAAAAAAAAAAAAA23; };
+		AAAAAAAAAAAAAAAAAAAAAA29 = {isa = PBXBuildFile; fileRef = AAAAAAAAAAAAAAAAAAAAAA23; };
 		AAAAAAAAAAAAAAAAAAAAAA24 = {isa = PBXFileReference; lastKnownFileType = text; path = "Sources/PhotoSyncCore/Resources/AdvancedDedup/LICENSE-SSCD.txt"; sourceTree = "<group>"; };
 		AAAAAAAAAAAAAAAAAAAAAA27 = {isa = PBXBuildFile; fileRef = AAAAAAAAAAAAAAAAAAAAAA24; };
 		AAAAAAAAAAAAAAAAAAAAAA25 = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = "Design/Icons/PhotosYNC.icon"; sourceTree = "<group>"; };
@@ -22,17 +23,17 @@
 		AAAAAAAAAAAAAAAAAAAAAAA7 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = PhotoSyncTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		AAAAAAAAAAAAAAAAAAAAAA30 = {isa = PBXSourcesBuildPhase; files = (AAAAAAAAAAAAAAAAAAAAAA26); };
 		AAAAAAAAAAAAAAAAAAAAAA31 = {isa = PBXResourcesBuildPhase; files = (AAAAAAAAAAAAAAAAAAAAAA27, AAAAAAAAAAAAAAAAAAAAAA28); };
-		AAAAAAAAAAAAAAAAAAAAAA32 = {isa = PBXSourcesBuildPhase; files = (); };
+		AAAAAAAAAAAAAAAAAAAAAA32 = {isa = PBXSourcesBuildPhase; files = (AAAAAAAAAAAAAAAAAAAAAA29); };
 		AAAAAAAAAAAAAAAAAAAAAA33 = {isa = PBXResourcesBuildPhase; files = (); };
 		AAAAAAAAAAAAAAAAAAAAAA10 = {isa = XCConfigurationList; buildConfigurations = (AAAAAAAAAAAAAAAAAAAAAA40, AAAAAAAAAAAAAAAAAAAAAA50); defaultConfigurationName = Release; };
 		AAAAAAAAAAAAAAAAAAAAAA40 = {isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = macosx; SWIFT_VERSION = 5.0; CLANG_ENABLE_MODULES = YES; MACOSX_DEPLOYMENT_TARGET = 13.0; CODE_SIGN_IDENTITY = "-"; GENERATE_INFOPLIST_FILE = YES; ONLY_ACTIVE_ARCH = YES; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; };
 		AAAAAAAAAAAAAAAAAAAAAA50 = {isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = macosx; SWIFT_VERSION = 5.0; CLANG_ENABLE_MODULES = YES; MACOSX_DEPLOYMENT_TARGET = 13.0; CODE_SIGN_IDENTITY = "-"; GENERATE_INFOPLIST_FILE = YES; SWIFT_COMPILATION_MODE = wholemodule; }; };
 		AAAAAAAAAAAAAAAAAAAAAA11 = {isa = XCConfigurationList; buildConfigurations = (AAAAAAAAAAAAAAAAAAAAAA41, AAAAAAAAAAAAAAAAAAAAAA51); defaultConfigurationName = Release; };
-		AAAAAAAAAAAAAAAAAAAAAA41 = {isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = PhotosYNC; PRODUCT_BUNDLE_IDENTIFIER = com.example.PhotoSync; MARKETING_VERSION = 0.4.1; CURRENT_PROJECT_VERSION = 34; INFOPLIST_KEY_LSUIElement = YES; INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于检测重复、导入原件、补齐实况照片，并在确认原件完整后清理被替代的独立照片和视频。"; ASSETCATALOG_COMPILER_APPICON_NAME = PhotosYNC; COREML_CODEGEN_LANGUAGE = None;  }; };
-		AAAAAAAAAAAAAAAAAAAAAA51 = {isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_NAME = PhotosYNC; PRODUCT_BUNDLE_IDENTIFIER = com.example.PhotoSync; MARKETING_VERSION = 0.4.1; CURRENT_PROJECT_VERSION = 34; INFOPLIST_KEY_LSUIElement = YES; INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于检测重复、导入原件、补齐实况照片，并在确认原件完整后清理被替代的独立照片和视频。"; ASSETCATALOG_COMPILER_APPICON_NAME = PhotosYNC; COREML_CODEGEN_LANGUAGE = None;  }; };
+		AAAAAAAAAAAAAAAAAAAAAA41 = {isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = PhotosYNC; PRODUCT_BUNDLE_IDENTIFIER = com.example.PhotoSync; MARKETING_VERSION = 0.5.0; CURRENT_PROJECT_VERSION = 36; INFOPLIST_KEY_LSUIElement = YES; INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于检测重复、导入原件和补齐实况照片。只有你点击清理并通过核验后，才会请求删除列出的实况副本、独立照片和视频。"; ASSETCATALOG_COMPILER_APPICON_NAME = PhotosYNC; COREML_CODEGEN_LANGUAGE = None;  }; };
+		AAAAAAAAAAAAAAAAAAAAAA51 = {isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_NAME = PhotosYNC; PRODUCT_BUNDLE_IDENTIFIER = com.example.PhotoSync; MARKETING_VERSION = 0.5.0; CURRENT_PROJECT_VERSION = 36; INFOPLIST_KEY_LSUIElement = YES; INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于检测重复、导入原件和补齐实况照片。只有你点击清理并通过核验后，才会请求删除列出的实况副本、独立照片和视频。"; ASSETCATALOG_COMPILER_APPICON_NAME = PhotosYNC; COREML_CODEGEN_LANGUAGE = None;  }; };
 		AAAAAAAAAAAAAAAAAAAAAA12 = {isa = XCConfigurationList; buildConfigurations = (AAAAAAAAAAAAAAAAAAAAAA42, AAAAAAAAAAAAAAAAAAAAAA52); defaultConfigurationName = Release; };
-		AAAAAAAAAAAAAAAAAAAAAA42 = {isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = PhotoSyncTests; MACOSX_DEPLOYMENT_TARGET = 14.0; PRODUCT_BUNDLE_IDENTIFIER = local.photosync.tests; SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) TESTING";  }; };
-		AAAAAAAAAAAAAAAAAAAAAA52 = {isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_NAME = PhotoSyncTests; MACOSX_DEPLOYMENT_TARGET = 14.0; PRODUCT_BUNDLE_IDENTIFIER = local.photosync.tests; SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) TESTING";  }; };
+		AAAAAAAAAAAAAAAAAAAAAA42 = {isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = PhotoSyncTests; COREML_CODEGEN_LANGUAGE = None; MACOSX_DEPLOYMENT_TARGET = 14.0; PRODUCT_BUNDLE_IDENTIFIER = local.photosync.tests; SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) TESTING";  }; };
+		AAAAAAAAAAAAAAAAAAAAAA52 = {isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_NAME = PhotoSyncTests; COREML_CODEGEN_LANGUAGE = None; MACOSX_DEPLOYMENT_TARGET = 14.0; PRODUCT_BUNDLE_IDENTIFIER = local.photosync.tests; SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) TESTING";  }; };
 	};
 	rootObject = AAAAAAAAAAAAAAAAAAAAAAA1;
 }

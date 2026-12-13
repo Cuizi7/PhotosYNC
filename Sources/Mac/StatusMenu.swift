@@ -9,7 +9,7 @@ extension ProgressSnapshot {
             let format = IntegerFormatStyle<Int>.number.locale(Locale(identifier: "zh_CN"))
             return "正在建立图库索引 · 已检查 \(checked.formatted(format)) / \(total.formatted(format)) 项"
         case .sources: return "已处理 \(processed) 项 · 已发现 \(discovered) 项"
-        case .completion: return "正在补齐和核对 Live Photo"
+        case .completion: return "正在核对替代照片和 Live Photo"
         case .idle:
             if phase == .paused { return "已完成的结果会保留" }
             if phase == .waiting { return "部分项目需要重试，已保留同步进度" }
@@ -18,6 +18,7 @@ extension ProgressSnapshot {
     }
 
     func sourceStatus(_ path: String) -> String? {
+        if let stalled = issues.first(where: { $0.stage == .stalled && $0.path == path }) { return stalled.reason }
         if issues.contains(where: { $0.stage == .root && $0.path == path }) { return "来源目录不可用，等待恢复" }
         let related = issues.filter { $0.path.hasPrefix(path + "/") }
         if related.contains(where: { $0.stage == .directory }) { return "部分子目录不可用" }
@@ -32,7 +33,7 @@ extension ProgressSnapshot.Phase {
         case .preparing: return "photo.stack"
         case .syncing: return "arrow.triangle.2.circlepath"
         case .paused: return "pause.fill"
-        case .action: return "exclamationmark"
+        case .action, .partial: return "exclamationmark"
         case .waiting: return "hourglass"
         case .complete: return "checkmark"
         }
@@ -40,7 +41,7 @@ extension ProgressSnapshot.Phase {
 
     var color: Color {
         switch self {
-        case .waiting, .action: return .orange
+        case .waiting, .action, .partial: return .orange
         case .complete: return .green
         case .paused: return .secondary
         default: return .accentColor
@@ -122,6 +123,12 @@ struct SummaryView: View {
             if state.stage == .library && state.retryCount > 0 {
                 Text("\(state.retryCount) 项待重试").foregroundStyle(.secondary).font(.caption)
             }
+            if state.limited > 0 || state.conflicts > 0 {
+                HStack {
+                    if state.limited > 0 { Text("\(state.limited) 项受限") }
+                    if state.conflicts > 0 { Text("\(state.conflicts) 组实况照片有冲突") }
+                }.foregroundStyle(.secondary).font(.caption)
+            }
             if state.stage != .library && state.discovered > 0 {
                 HStack {
                     Text("已导入 \(state.imported)")
@@ -130,6 +137,9 @@ struct SummaryView: View {
                     Spacer()
                     Text("已清理 \(state.retired)")
                 }.font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                if let exact = state.decisions["原件内容相同"], exact > 0 {
+                    Text("跳过项中有 \(exact) 个原件内容相同").font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -158,7 +168,7 @@ struct AccessView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("连接系统照片图库", systemImage: "photo.on.rectangle.angled").font(.headline)
-            Text("新版会重新建立索引。启用首个来源后，将补齐实况照片，并在核对原件后自动清理已被替代的单项。部分标题等信息可能丢失。")
+            Text("新版会重新建立索引。启用来源后自动补齐 Live Photo，只有你点击“清理”才会请求删除已被替代的旧项目。")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Button(session.access == .notDetermined ? "授权访问照片…" : "打开照片隐私设置…") {
                 session.authorize()
@@ -187,6 +197,7 @@ struct StatusMenu: View {
             }.buttonStyle(.plain)
             if session.access == .authorized {
                 SummaryView(state: controller.snapshot)
+                CleanupLink(session: session, controller: controller)
                 if !controller.sources.isEmpty {
                     Divider()
                     ForEach(controller.sources.prefix(3)) { source in

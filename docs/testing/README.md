@@ -12,14 +12,31 @@ xcodebuild -project PhotoSync.xcodeproj -scheme PhotoSync -configuration Debug \
 
 Test 动作只运行非宿主 XCTest。读取[固定图片](../../Tests/Fixtures/AdvancedDedup/README.md)与[自制媒体](../../Tests/Fixtures/LivePhotoPortable/README.md)，使用临时 SQLite、可控回调和模拟图库。无需访问系统照片。可追加 `-only-testing:PhotoSyncTests/RoundTests` 等筛选条件。任何失败、零项执行或未说明的跳过都要检查。
 
-- `ScaleTests` 写入 100,000 条合成资产和 1,024 维向量，报告准备、复用和单项更新耗时。实际模型另用 33 例验证。
-- `RecoveryTests` 使用独立子进程模拟中断。`PresentationTests` 只对演示环境离屏绘制，在 `work/Rendered/` 生成菜单与设置的浅深色图片。
+### 测试边界
+
+- 组件测试通过接口给出输入，核对返回结果、错误和外部副作用。改变目录遍历顺序、批次大小、内部队列或缓存布局时，用例应保持有效。
+- 同步测试用 [SyncTestCase](../../Tests/SyncTests/FixtureDirectory.swift) 准备隔离来源和 [FakeLibrary](../../Tests/SyncTests/FakeLibrary.swift)。通过同步进度、实际读写请求、图库内容和重启后的结果验收。只有会影响下载、重导或误删的外部调用才检查次数。
+- `RecoveryTests` 使用[固定的 0.4.0 数据格式](../../Tests/Fixtures/LegacySync-v1.sql)和[旧分析记录](../../Tests/Fixtures/LegacyAnalysis-v1.sql)、[未决删除](../../Tests/Fixtures/LegacyRemoval-v1.sql)、[混合清理未决记录](../../Tests/Fixtures/LegacyMixedRemoval-v1.sql)验证升级。`CrashRecoveryTests` 在独立子进程写入时模拟中断。升级样本保持原格式，不随当前库定义重写。
+- `ScaleTests` 用 100,000 条合成资产检查复用和增量读取，并报告耗时。`MediaTests` 用测试包中预编译的 SSCD 模型验证 33 组实际判重结果。
+- `PresentationTests` 只对演示环境离屏绘制，在 `work/Rendered/` 生成菜单、设置和清理清单的浅深色图片。
 - 测试构建完成后可单独执行 60 秒空闲测量。CPU 时间包含 XCTest 进程开销。
 
 ```sh
 PHOTOSYNC_MEASURE_IDLE=1 xcrun xctest -XCTest PhotoSyncTests.ControllerTests/testIdle \
   work/RewriteTests/Build/Products/Debug/PhotoSyncTests.xctest
 ```
+
+### 无人值守同步回归
+
+- 同批普通照片交换枚举顺序后都只应写入最佳版本。分别验证写入拒绝、结果未知、暂停恢复、相似链两端保留，以及清理部分旧件后重启仍可复核其余项目。
+- `ExactContentTests` 使用双帧 GIF、同长度不同内容的影片、普通照片和实况组合，覆盖精确优先、大小预筛、旧库补算、成功回执、版本变更、编辑优先级、手动清理与重启。`PhotoKitTests` 验证流式哈希在临时空间已满时仍能工作，以及取消或错误回调不会生成有效指纹。`ControllerTests` 和 `PresentationTests` 检查编辑损失确认及混合清单。
+
+- `SourceFolderTests`、`RoundTests` 验证格式过滤、来源并发、视频别名、统计与中断。`LivePhotoTests` 验证配对、组内判重和迟到副本。固定超限、临时占用和重新准入见 `IndexTests`、`PhotoKitTests`。
+- `MediaTests` 将[自制 MPG 样本](../../Tests/Fixtures/PreciseTiming.mpg.lzfse)解压到临时目录，核对直接读取和带进度回调的音轨及配对信息。样本为 10 秒黑画面和 689.0625 Hz 合成音，使用 FFmpeg 9.0.2 编码为 MPEG-1 视频和 MP2 音轨，按 CC0 1.0 提供。macOS 27.2.1 默认读取该文件会报 `-12979`。测试以最终读取结果为准，允许其他系统直接成功。
+- 慢读测试以模拟时钟区分持续读取和停滞，检查同目录继续处理、跨轮不重开、已知配对不会缩组，以及文件替换后的重试。实况视频比较时临时移走原件，再恢复原版本，检验元数据缓存命中不会重置连续失败的间隔。用 `MediaTests` 核对有无进度回调的视频元数据与取消行为、超宽 JPEG 视觉结果和并发解码预算。`IndexTests` 验证旧内存上限记录升级后会重试。
+- `CleanupTests`、`RecoveryTests` 和 `ControllerTests` 验证无人点击时零删除、整批变更、复核失败、暂停和迟到回调。手动提交与定时扫描必须分开验证。恢复测试让一次扫描在定时点前一秒结束，保持时钟不动，检查只有离线根目录恢复才会启动新一轮。同时模拟已恢复根目录中的慢属性读取，验证离线提示按来源立即清除。测试拒绝、超时和回调丢失时使用模拟图库。
+- `LivePhotoTests` 和 `CleanupTests` 还覆盖多套来源的配对边界、像素与总字节排序、动作差异、独立视频精确比较、未标记版本的变更、暂停与提交前变更，以及清理后的下一轮。`PresentationTests` 离屏绘制同名实况的尺寸、体积及风险提示。
+- 真实系统验证须单独获得授权。仅用明确标记的测试项目验证未点击不删除、取消后不重发、复核变更后不提交、批量成功只删除所列旧件。不可对用户图库已有项目开展清理测试。
 
 ## 未签名 Universal 编译
 

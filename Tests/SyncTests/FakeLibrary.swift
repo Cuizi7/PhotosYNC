@@ -3,11 +3,19 @@ import Foundation
 final class FakeLibrary: PhotoLibrary {
     struct Item {
         var asset: Asset
-        var files: [Part: URL]
+        var files: [Part: URL] {
+            didSet { asset.parts = Set(files.keys) }
+        }
+
+        init(asset: Asset, files: [Part: URL]) {
+            self.asset = asset
+            self.files = files
+            self.asset.parts = Set(files.keys)
+        }
     }
 
     var items = [String: Item]()
-    var reportedName: String?
+    var reportedName: (String) -> String = { $0 }
     var beforeWrite: (() -> Void)?
     var beforeCallback: (() -> Void)?
     var onRead: ((String, Part) -> Void)?
@@ -17,9 +25,18 @@ final class FakeLibrary: PhotoLibrary {
     var playback = true
     var sharedIDs: Set<String> = []
     func canRetire(_ asset: Asset) async throws -> Bool { !sharedIDs.contains(asset.id) }
+    var reportsSizes = true
     var catalogFailure: Error?
+    private(set) var catalogs = 0
+    var digestOnly: ((Asset, Part) throws -> ContentID)?
+    func contentID(_ asset: Asset, part: Part) async throws -> ContentID {
+        if let digestOnly { return try digestOnly(asset, part) }
+        return try await resource(asset, part: part).contentID()
+    }
     var readFailure: Error?
+    var motionFailure: Error?
     var didStart: (() async -> Void)?
+    private(set) var lastPlaceholder: String?
     var writes = [[String]]()
     var deletedIDs = [String]()
     var physicalWrites: Int { writes.count }
@@ -28,37 +45,66 @@ final class FakeLibrary: PhotoLibrary {
 
     @discardableResult
     func add(_ name: String, id: String, paired: String? = nil) -> Asset {
-        let asset = Asset(id: id, name: name, kind: name.hasSuffix(".mov") ? .video : .photo,
+        var asset = Asset(id: id, name: name, kind: name.hasSuffix(".mov") ? .video : .photo,
                           revision: "1", live: paired != nil)
         var files: [Part: URL] = [.original: Fixtures.original(name)]
         if let paired { files[.motion] = Fixtures.original(paired) }
+        asset.parts = Set(files.keys)
         items[id] = Item(asset: asset, files: files)
         return asset
     }
 
     func catalog() async throws -> [Asset] {
+        catalogs += 1
         if let catalogFailure { throw catalogFailure }
-        return items.values.map(\.asset).sorted { $0.id < $1.id }
+        return items.values.map { item in
+            var asset = item.asset
+            if reportsSizes {
+                asset.resourceSizes = item.files.compactMapValues { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }
+            }
+            return asset
+        }.sorted { $0.id < $1.id }
+    }
+    func changeCheck(for ids: Set<String>) -> () throws -> Void {
+        let originals = items.filter { ids.contains($0.key) }.mapValues(\.files)
+        return { [self] in
+            for (id, files) in originals where items[id]?.files != files { throw SyncProblem("original changed") }
+        }
     }
     func lookup(_ id: String) async throws -> Asset? { items[id]?.asset }
     func playable(_ asset: Asset) async throws -> Bool { playback }
     func resource(_ asset: Asset, part: Part) async throws -> Resource {
         reads.append((asset.id, part))
-        onRead?(asset.id, part)
+        defer { onRead?(asset.id, part) }
         if let readFailure { throw readFailure }
+        if part == .motion, let motionFailure { throw motionFailure }
         guard let item = items[asset.id], asset == item.asset, let file = item.files[part],
               denied[asset.id]?.contains(part) != true else { throw SyncProblem("unavailable") }
         return Resource(file)
     }
 
     func perform(_ change: Change, allowed: @escaping () -> Bool,
-                 bind: @escaping (String) throws -> Void) async -> Outcome {
+                 bind: @escaping (String) throws -> Void, submittedRemoval: @escaping () -> Void) async -> Outcome {
         beforeWrite?()
         guard allowed() else { return .rejected("stopped") }
-        if case let .remove(old, target, _) = change,
-           !(old + [target]).allSatisfy({ items[$0.id]?.asset == $0 }) { return .rejected("stale") }
-        if case let .remove(old, _, _) = change, old.contains(where: { sharedIDs.contains($0.id) }) {
-            return .rejected("shared")
+        if case .create(let upload) = change, let replacing = upload.replacing {
+            do {
+                try replacing.checkCurrent {
+                    guard items[$0.id]?.asset == $0 else { throw SyncProblem("changed") }
+                }
+            } catch { return .rejected("native changed") }
+        }
+        if case .remove(let groups, let natives, _) = change {
+            for item in items.values where item.asset.live && groups.contains(where: { $0.target.live }) {
+                guard natives.assets[item.asset.id] == item.asset else {
+                    return .rejected("native changed")
+                }
+            }
+            for group in groups {
+                guard (group.old + [group.target]).allSatisfy({ items[$0.id]?.asset == $0 }) else { return .rejected("stale") }
+                if group.old.contains(where: { sharedIDs.contains($0.id) }) { return .rejected("shared") }
+            }
+            do { try natives.checkChanges() } catch { return .rejected("native changed") }
         }
         currentWrites += 1
         maximumConcurrentWrites = max(currentWrites, maximumConcurrentWrites)
@@ -67,6 +113,7 @@ final class FakeLibrary: PhotoLibrary {
         case .create(let upload):
             let id = "created-\(writes.count)"
             do { try bind(id) } catch { return .unknown }
+            lastPlaceholder = id
             writes.append([upload.photo?.name, upload.video?.name].compactMap { $0 })
             await didStart?()
             if let result { return result }
@@ -74,13 +121,15 @@ final class FakeLibrary: PhotoLibrary {
             let live = upload.photo != nil && upload.video != nil
             var files: [Part: URL] = [.original: primary.url]
             if live { files[.motion] = upload.video?.url }
-            let asset = Asset(id: id, name: reportedName ?? primary.name, kind: upload.photo == nil ? .video : .photo,
+            let asset = Asset(id: id, name: reportedName(primary.name), kind: upload.photo == nil ? .video : .photo,
                               revision: "1", live: live)
             items[id] = Item(asset: asset, files: files)
             beforeCallback?()
             return .saved(id)
-        case .remove(let old, _, _):
+        case .remove(let groups, _, _):
+            let old = groups.flatMap(\.old)
             writes.append(old.map(\.id))
+            submittedRemoval()
             await didStart?()
             if let result { return result }
             for asset in old {

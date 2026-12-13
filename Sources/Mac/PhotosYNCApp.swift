@@ -9,6 +9,11 @@ final class DesktopSession: ObservableObject {
     @Published private(set) var login = false
     @Published private(set) var access: PHAuthorizationStatus = .notDetermined
     @Published var notice: String?
+    @Published var review: Review?
+    struct Review: Identifiable {
+        let id = UUID()
+        let groups: [CleanupGroup]
+    }
     private var settings: NSWindow?
     private var observers = [NSObjectProtocol]()
 
@@ -43,11 +48,18 @@ final class DesktopSession: ObservableObject {
         let paths = ["/Volumes/Home/Photos/MobileBackup/Camera", "/Volumes/Archive/家庭照片与视频/旅行/相机备份",
                      "/Volumes/Home/Scans/Film"]
         try store.setSources(paths.map { SourceFolder(URL(fileURLWithPath: $0, isDirectory: true)) })
+        let target = Asset(id: "kept", name: "IMG_0828.HEIC", kind: .photo, revision: "1", live: true)
+        let pair = PairRecord(identity: "demo", target: target.id, members: ["still", "movie"], audio: true, status: .verify)
+        let example = CleanupGroup(
+            target: target,
+            old: [Asset(id: "still", name: "IMG_0828.HEIC", kind: .photo, revision: "1"),
+                  Asset(id: "movie", name: "IMG_0828.MOV", kind: .video, revision: "1")],
+            evidence: .live(pair, natives: [target]))
         let controller = try SyncController(store: store, automatic: false) { _, _, _, _ in
             ProgressSnapshot(total: 98_761, checked: 3_420, retryCount: 2, issues: [
                 Issue(stage: .root, path: paths[1], reason: "网络目录暂时不可用"),
-                Issue(stage: .read, path: paths[2] + "/2024/11/Scan_0128.tiff", reason: "读取文件失败")
-            ])
+                Issue(stage: .read, path: paths[2] + "/2024/11/Scan_0128.jpg", reason: "读取文件失败")
+            ], cleanup: [example])
         }
         return DesktopSession(controller: controller, demo: true)
     }
@@ -67,7 +79,7 @@ final class DesktopSession: ObservableObject {
         let reads = SourceReads()
         let controller = try SyncController(store: store, log: log, reads: reads) { sources, budget, permit, report in
             let round = SyncRound(store: store, library: library, encoder: encoder, budget: budget,
-                                  reads: reads, allowed: permit.allowed)
+                                  reads: reads, permit: permit)
             return await round.run(sources: sources, report: report)
         }
         return DesktopSession(controller: controller)
@@ -117,6 +129,11 @@ final class DesktopSession: ObservableObject {
         }
         NSApp.activate(ignoringOtherApps: true)
         settings?.makeKeyAndOrderFront(nil)
+    }
+
+    func showCleanup() {
+        showSettings()
+        review = Review(groups: controller.snapshot.cleanup)
     }
 
     func revealLog() {

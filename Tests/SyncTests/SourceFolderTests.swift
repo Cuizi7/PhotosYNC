@@ -9,6 +9,10 @@ final class SourceFolderTests: XCTestCase {
         for name in [".secret.jpg", "RAW.dng", "x.xmp", "a.PSD", "Example.app/real.jpg", "sub/one.jpg"] {
             try disk.put("src/" + name)
         }
+        for ext in ["tif", "TIFF", "PsD", "raw", "DNG", "cr2", "CR3", "nef", "arw", "raf", "orf", "rw2", "pef", "xyz"] {
+            try disk.put("src/extra." + ext)
+            try disk.put("src/sub/raw." + ext)
+        }
         let link = root.appendingPathComponent("other")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: disk.root)
         func inventory() throws -> [String: Data] {
@@ -26,6 +30,8 @@ final class SourceFolderTests: XCTestCase {
         let page = try await source.list(root)
         XCTAssertEqual(page.files.map(\.name).sorted(), ["a.HEIC", "b.MOV"])
         XCTAssertEqual(page.folders.map(\.lastPathComponent), ["sub"])
+        let sub = try await source.list(XCTUnwrap(page.folders.first))
+        XCTAssertEqual(sub.files.map(\.name), ["one.jpg"])
         XCTAssertEqual(try inventory(), before)
         let alias = SourceFolder(URL(fileURLWithPath: "/private" + root.path, isDirectory: true))
         if root.path.hasPrefix("/var/") {

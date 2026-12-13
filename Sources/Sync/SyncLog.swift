@@ -6,15 +6,50 @@ final class SyncLog: @unchecked Sendable {
 
     init(folder: URL) { self.folder = folder }
 
-    func append(_ result: ProgressSnapshot, round: String, elapsed: TimeInterval) throws {
-        let event: [String: Any] = [
+    func append(_ result: ProgressSnapshot, round: String, elapsed: TimeInterval, trigger: Trigger = .manual) throws {
+        let sources: [[String: Any]] = result.sources.enumerated().map { slot, progress in
+            ["slot": slot + 1, "state": progress.state.rawValue, "discovered": progress.discovered,
+             "processed": progress.processed, "previous": progress.previous, "reasons": progress.reasons]
+        }
+        var event: [String: Any] = [
             "timestamp": ISO8601DateFormatter().string(from: Date()),
             "round": round, "seconds": elapsed, "state": result.phase.rawValue,
+            "event": "round", "trigger": trigger.rawValue, "sources": sources,
             "checked": result.checked, "processed": result.processed, "imported": result.imported,
             "skipped": result.skipped, "retired": result.retired, "retry": result.retryCount,
+            "discovered": result.discovered, "targets": result.targets, "recovered": result.recovered,
+            "cleanup": result.cleanupCount,
+            "limited": result.limited, "conflicts": result.conflicts,
+            "previous": result.sources.reduce(0) { $0 + $1.previous },
+            "reasons": Dictionary(grouping: result.issues, by: \.diagnosticKey).mapValues(\.count),
             "decisions": result.decisions,
             "errors": Dictionary(grouping: result.issues, by: { $0.stage.rawValue }).mapValues(\.count)
         ]
+        event["pending"] = result.pending?.rawValue
+        event["blockedStage"] = result.blockedStage?.rawValue
+        try write(event)
+    }
+
+    func settled(_ intent: Intent, outcome: Outcome, round: String) throws {
+        let saved: Bool
+        switch outcome {
+        case .saved: saved = true
+        case .rejected: saved = false
+        case .unknown: return
+        }
+        let inputs: Int, retired: Int
+        switch intent {
+        case .create(let files, _, _, _): (inputs, retired) = (files.count, 0)
+        case .removal(let record): (inputs, retired) = (0, record.members.count)
+        case .removals(let records): (inputs, retired) = (0, records.reduce(0) { $0 + $1.members.count })
+        }
+        try write(["timestamp": ISO8601DateFormatter().string(from: Date()), "event": "lateSettlement",
+                   "round": round, "operation": intent.kind.rawValue, "result": saved ? "saved" : "rejected",
+                   "imported": saved ? inputs : 0, "retired": saved ? retired : 0,
+                   "targets": saved && intent.kind == .create ? 1 : 0])
+    }
+
+    private func write(_ event: [String: Any]) throws {
         var bytes = try JSONSerialization.data(withJSONObject: event, options: .sortedKeys)
         bytes.append(10)
         try lock.withLock {

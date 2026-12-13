@@ -1,156 +1,232 @@
 import XCTest
 import SQLite3
+import AppKit
 
-final class RecoveryTests: XCTestCase {
-    private func input(_ disk: FixtureDirectory) throws -> SourceFile {
-        let url = try disk.put("src/original.jpg")
-        return try SourceFile(folder: SourceFolder(url.deletingLastPathComponent()), url: url, kind: .photo)
-    }
-    private func create(_ file: SourceFile) -> Change {
-        .create(Import(files: [file], photo: Resource(file.url)))
-    }
-
-    func testNewStoreAndReaddedSource() async throws {
-        let disk = try FixtureDirectory()
-        let sentinel = try disk.put("legacy.sqlite")
-        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: sentinel.path)
-        let store = try Store(at: disk.database)
-        XCTAssertEqual(try store.sources(), [])
-        XCTAssertThrowsError(try Store(at: disk.database))
-        let file = try input(disk)
-        let root = SourceFolder(file.url.deletingLastPathComponent())
-        try store.setSources([root])
-        let fake = FakeLibrary()
-        _ = try await LibraryWriter(store, fake).submit(create(file))
-        try store.setSources([])
-        try store.setSources([root])
-        XCTAssertEqual(try store.sources().first?.id, root.id)
-        try store.record(file, skipped: "changed")
-        XCTAssertEqual(try store.success(file), "created-0")
-        XCTAssertThrowsError(try store.setSources([root, root]))
-    }
-
-    func testLostCompletion() async throws {
-        let disk = try FixtureDirectory()
-        let file = try input(disk)
-        let fake = FakeLibrary()
+final class RecoveryTests: SyncTestCase {
+    func testLostReceiptRequiresMatchingPlaceholderKindAndLiveStatus() async throws {
+        try disk.put("a/p.jpg", "paired.jpg")
+        try disk.put("a/p.mov", "paired.mov")
         fake.result = .unknown
-        do {
-            let writer = try LibraryWriter(Store(at: disk.database), fake)
-            _ = try await writer.submit(create(file))
+        let lost = await scan()
+        XCTAssertEqual(lost.pending, .create)
+        XCTAssertEqual(lost.imported, 0)
+        let id = try XCTUnwrap(fake.lastPlaceholder)
+        try await restart()
+        fake.result = nil
+        for item in [nil, "above.mov", "paired.jpg"] {
+            if let item { fake.add(item, id: id) }
+            let unresolved = await scan()
+            XCTAssertEqual(unresolved.phase, .waiting)
+            XCTAssertEqual(unresolved.pending, .create)
         }
-        let reopened = try LibraryWriter(Store(at: disk.database), fake)
-        XCTAssertFalse(try reopened.reconcile([]))
-        let wrongKind = Asset(id: "created-0", name: "", kind: .video, revision: "1")
-        XCTAssertFalse(try reopened.reconcile([wrongKind]))
-        _ = try? await reopened.submit(create(file))
+        fake.add("paired.jpg", id: id, paired: "paired.mov")
+        let found = await scan()
+        XCTAssertEqual(found.recovered, 2)
+        XCTAssertEqual(found.imported, 2)
+        XCTAssertEqual(found.targets, 1)
+        let next = await scan()
+        XCTAssertEqual(next.recovered, 0)
+        XCTAssertEqual(next.sources.first?.previous, 2)
         XCTAssertEqual(fake.physicalWrites, 1)
-        XCTAssertTrue(try reopened.reconcile([fake.add("plain.jpg", id: "created-0")]))
-        XCTAssertEqual(try reopened.store.success(file), "created-0")
     }
 
-    func testUnknownDeleteAndDefiniteRejection() async throws {
-        let disk = try FixtureDirectory()
-        let fake = FakeLibrary()
-        let old = fake.add("paired.jpg", id: "old")
-        let target = fake.add("paired.jpg", id: "target", paired: "paired.mov")
-        let pair = PairRecord(identity: "id", target: target.id, members: [old.id], audio: true, status: .verify)
-        let deletion = Change.remove(old: [old], keeping: target, pair: pair)
-        do {
-            let writer = try LibraryWriter(Store(at: disk.database), fake)
-            fake.result = .rejected("refused")
-            _ = try await writer.submit(deletion)
-            XCTAssertTrue(try writer.reconcile([]))
-            fake.result = .unknown
-            _ = try await writer.submit(deletion)
-        }
-        XCTAssertEqual(fake.physicalWrites, 2)
-        let reopened = try LibraryWriter(Store(at: disk.database), fake)
-        XCTAssertFalse(try reopened.reconcile([target]))
+    func testInterruptedBatchCountsOnlySubmittedInputs() async throws {
+        try disk.put("a/p.jpg", "paired.jpg")
+        try disk.put("a/p.mov", "paired.mov")
+        try disk.put("a/other.mov", "above.mov")
+        fake.result = .unknown
+        let report = await scan()
+        XCTAssertEqual(report.pending, .create)
+        XCTAssertEqual(fake.physicalWrites, 1)
+        XCTAssertEqual(report.imported, 0)
+        XCTAssertEqual(report.sources.first?.processed, report.processed)
+        XCTAssertLessThanOrEqual(report.processed, report.discovered)
     }
 
-    func testSingleWriter() async throws {
-        let disk = try FixtureDirectory()
-        let fake = FakeLibrary()
-        let writer = try LibraryWriter(Store(at: disk.database), fake)
-        let request = try create(input(disk))
-        fake.didStart = { [weak fake] in
-            fake?.didStart = nil
-            _ = try? await writer.submit(request)
-            XCTAssertEqual(try? writer.reconcile([]), false)
-        }
-        _ = try await writer.submit(request)
+    func testVerificationFailureKeepsSavedCounts() async throws {
+        fake.add("paired.mov", id: "old")
+        try disk.put("a/part.jpg", "paired.jpg")
+        fake.beforeCallback = { [weak fake] in fake?.readFailure = LibraryUnavailable(errorDescription: "offline") }
+        let result = await scan()
+        XCTAssertEqual(result.phase, .action)
+        XCTAssertNil(result.pending)
+        XCTAssertEqual(result.imported, 1)
+        XCTAssertEqual(result.targets, 1)
+        fake.readFailure = nil
+        let resumed = await scan()
+        XCTAssertEqual(resumed.cleanupCount, 1)
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
+    func testTimeoutBlocksNewWritersUntilLateSaveSettles() async throws {
+        try disk.put("a/new.mov", "above.mov")
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        fake.didStart = { for await _ in gate.stream {} }
+        let timeout = await scan(timeout: .milliseconds(100))
+        XCTAssertEqual(timeout.pending, .create)
+        let blocked = await scan()
+        XCTAssertEqual(blocked.pending, .create)
+        XCTAssertEqual(fake.physicalWrites, 1)
+        gate.continuation.finish()
+        try await restart()
+        let settled = await scan()
+        XCTAssertEqual(settled.phase, .complete)
+        XCTAssertEqual(settled.sources.first?.previous, 1)
         XCTAssertEqual(fake.maximumConcurrentWrites, 1)
         XCTAssertEqual(fake.physicalWrites, 1)
     }
 
-    func testDatabaseLockedAfterSave() async throws {
-        let disk = try FixtureDirectory()
-        let writer = try LibraryWriter(Store(at: disk.database), FakeLibrary())
-        let fake = try XCTUnwrap(writer.library as? FakeLibrary)
-        let file = try input(disk)
-        var connection: OpaquePointer?
-        XCTAssertEqual(sqlite3_open(disk.database.path, &connection), SQLITE_OK)
-        defer { sqlite3_close(connection) }
-        fake.beforeCallback = { XCTAssertEqual(sqlite3_exec(connection, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK) }
-        _ = try? await writer.submit(create(file))
-        XCTAssertNil(try writer.store.success(file))
-        sqlite3_exec(connection, "ROLLBACK", nil, nil, nil)
-        XCTAssertTrue(try writer.reconcile(Array(fake.items.values.map(\.asset))))
-        XCTAssertEqual(try writer.store.success(file), "created-0")
-    }
-
-    func testFutureSchema() throws {
-        let disk = try FixtureDirectory()
-        var db: OpaquePointer?
-        sqlite3_open(disk.database.path, &db)
-        sqlite3_exec(db, "PRAGMA user_version = 999", nil, nil, nil)
-        sqlite3_close(db)
-        XCTAssertThrowsError(try Store(at: disk.database))
-    }
-
-    func testTimeoutHoldsPhysicalSlotAndLateSuccessSettles() async throws {
-        let disk = try FixtureDirectory()
-        let file = try input(disk)
-        let store = try Store(at: disk.database)
-        let fake = FakeLibrary()
-        let gate = AsyncStream<Void>.makeStream()
-        fake.didStart = { for await _ in gate.stream {} }
-        let writer = LibraryWriter(store, fake, timeout: .milliseconds(50))
-        let fallback = Task { try await Task.sleep(for: .seconds(1)); gate.continuation.finish() }
-        let result = try await writer.submit(create(file))
-        XCTAssertEqual(result, .unknown)
-        XCTAssertNil(try store.success(file))
-        let other = LibraryWriter(store, fake)
-        let unavailable = try await other.submit(create(file))
-        XCTAssertEqual(unavailable, .unknown)
+    func testLockedDatabaseAfterSaveRecoversExactlyOnce() async throws {
+        try disk.put("a/receipt.jpg")
+        let lock = try SQLiteFixture(disk.database)
+        fake.beforeCallback = { lock.execute("BEGIN IMMEDIATE") }
+        let interrupted = await scan()
+        XCTAssertEqual(interrupted.pending, .create)
+        lock.execute("ROLLBACK")
+        fake.beforeCallback = nil
+        try await restart()
+        let recovered = await scan()
+        XCTAssertEqual(recovered.recovered, 1)
+        XCTAssertEqual(recovered.targets, 1)
         XCTAssertEqual(fake.physicalWrites, 1)
-        gate.continuation.finish()
-        fallback.cancel()
-        for _ in 0..<100 {
-            if try store.success(file) != nil { break }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        XCTAssertEqual(try store.success(file), "created-0")
-        XCTAssertTrue(try other.reconcile([]))
     }
 
-    func testProcessInterruption() throws {
+    func testLegacyRemovalRequiresReviewEvenWhenSourceAvailabilityChanges() async throws {
+        let db = disk.root.appendingPathComponent("v1.sqlite")
+        try SQLiteFixture(db).loadV1("Removal")
+        let legacy = try Store(at: db)
+        fake.add("paired.jpg", id: "kept", paired: "paired.mov")
+        let folder = SourceFolder(disk.root.appendingPathComponent("offline"))
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.id) }
+        for pass in 0...2 {
+            if pass == 1 { try disk.put("offline/new.jpg") }
+            if pass == 2 { try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: folder.id) }
+            let result = await SyncRound(store: legacy, library: fake, encoder: encoder).run(sources: [folder])
+            XCTAssertEqual(result.sourceStatus(folder.id) != nil, pass != 1)
+            XCTAssertEqual(result.phase, .waiting)
+            XCTAssertEqual(result.pending, .removal)
+            XCTAssertTrue(result.activity.contains("人工核实"))
+        }
+        XCTAssertEqual(fake.catalogs, 0)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testUnconfirmedMixedRemovalFromAnEarlierBuildStopsAllWrites() async throws {
+        let db = disk.root.appendingPathComponent("mixed.sqlite")
+        try SQLiteFixture(db).loadV1("MixedRemoval")
+        try disk.put("a/new.jpg")
+        let legacy = try Store(at: db)
+        try legacy.setSources([source])
+        let state = await SyncRound(store: legacy, library: fake, encoder: encoder).run(sources: [source])
+        XCTAssertEqual(state.pending, .removal)
+        XCTAssertEqual(state.phase, .waiting)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testUpgradeRechecksUnclassifiedTIFFAndUnversionedMotion() async throws {
+        let photo = source.root.appendingPathComponent("renamed.jpg")
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: Fixtures.original("plain.jpg"))))
+        try XCTUnwrap(bitmap.tiffRepresentation).write(to: photo)
+        let movie = try disk.put("a/old.mov", "paired.mov")
+        let db = disk.root.appendingPathComponent("v1.sqlite")
+        try SQLiteFixture(db).loadV1("Analysis", files: [
+            "photo": SourceFile(folder: source, url: photo, kind: .photo),
+            "movie": SourceFile(folder: source, url: movie, kind: .video)
+        ])
+        let legacy = try Store(at: db)
+        try legacy.setSources([source])
+        fake.add("paired.jpg", id: "native", paired: "paired.mov")
+        let changed = try disk.put("library/new.mov", "paired.mov")
+        try (Data(contentsOf: changed) + Data([0])).write(to: changed)
+        fake.items["native"]?.files[.motion] = changed
+        fake.items["native"]?.asset.revision = "new"
+        // The new target is seen before the source becomes available.
+        _ = await SyncRound(store: legacy, library: fake, encoder: encoder).run(sources: [])
+        let result = await SyncRound(store: legacy, library: fake, encoder: encoder).run(sources: [source])
+        XCTAssertEqual(result.discovered, 1)
+        XCTAssertEqual(result.conflicts, 1)
+        XCTAssertTrue(result.cleanup.isEmpty)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testFailedTransactionDoesNotExposePartialResultsAfterRestart() async throws {
+        try store.set("first", "previous")
+        XCTAssertThrowsError(try store.transaction {
+            try store.set("first", "updated")
+            try store.set("second", "added")
+            throw SyncProblem("interrupted")
+        })
+        try await restart()
+        XCTAssertEqual(try store.setting("first"), "previous")
+        XCTAssertNil(try store.setting("second"))
+    }
+
+    func testExclusiveStoreAndFutureVersionRefusal() throws {
+        XCTAssertThrowsError(try Store(at: disk.database))
+        XCTAssertThrowsError(try store.setSources([source, source]))
+        let future = disk.root.appendingPathComponent("future.sqlite")
+        try SQLiteFixture(future).execute("PRAGMA user_version = 999")
+        let before = try Data(contentsOf: future)
+        XCTAssertThrowsError(try Store(at: future))
+        XCTAssertEqual(try Data(contentsOf: future), before)
+    }
+}
+
+final class CrashRecoveryTests: XCTestCase {
+    func testProcessInterruption() async throws {
         let key = "PHOTOSYNC_TEST_CRASH_DB"
+        let fake = FakeLibrary()
+        let encoder = Fixtures.encoder
         if let path = ProcessInfo.processInfo.environment[key] {
-            let store = try Store(at: URL(fileURLWithPath: path))
-            try store.begin(.create(Import(files: [], photo: Resource(Fixtures.original("plain.jpg")))))
-            Darwin._exit(42)
+            let db = URL(fileURLWithPath: path)
+            let folder = SourceFolder(db.deletingLastPathComponent().appendingPathComponent("crash"))
+            let records = try Store(at: db)
+            try records.setSources([folder])
+            fake.didStart = { Darwin._exit(42) }
+            _ = await SyncRound(store: records, library: fake, encoder: encoder).run(sources: [folder])
+            return XCTFail("Expected a write to start")
         }
         let disk = try FixtureDirectory()
+        let db = disk.database
+        let folder = SourceFolder(try disk.directory("crash"))
+        try disk.put("crash/file.mov", "above.mov")
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        child.arguments = ["xctest", "-XCTest", "PhotoSyncTests.RecoveryTests/testProcessInterruption", Bundle(for: Self.self).bundlePath]
-        child.environment = [key: disk.database.path, "PATH": "/usr/bin:/bin", "HOME": disk.root.path]
+        child.arguments = ["xctest", "-XCTest", "PhotoSyncTests.CrashRecoveryTests/testProcessInterruption", Bundle(for: Self.self).bundlePath]
+        child.environment = [key: db.path, "PATH": "/usr/bin:/bin", "HOME": disk.root.path]
         try child.run()
         child.waitUntilExit()
         XCTAssertEqual(child.terminationStatus, 42)
-        let writer = try LibraryWriter(Store(at: disk.database), FakeLibrary())
-        XCTAssertEqual(try? writer.reconcile([]), false)
+        let result = await SyncRound(store: try Store(at: db), library: fake, encoder: encoder).run(sources: [folder])
+        XCTAssertEqual(result.pending, .create)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+}
+
+// A second SQLite client can supply a legacy file or simulate a competing writer.
+final class SQLiteFixture {
+    private let db: OpaquePointer
+    init(_ file: URL) throws {
+        var connection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(file.path, &connection), SQLITE_OK)
+        db = try XCTUnwrap(connection)
+    }
+    deinit { sqlite3_close(db) }
+
+    func loadV1(_ scenario: String, files: [String: SourceFile] = [:]) throws {
+        for name in ["Sync", scenario] {
+            let url = Fixtures.repo.appendingPathComponent("Tests/Fixtures/Legacy\(name)-v1.sql")
+            var script = try String(contentsOf: url, encoding: .utf8)
+            for (key, file) in files {
+                script = script.replacingOccurrences(of: "@\(key).path", with: file.url.path.replacingOccurrences(of: "'", with: "''"))
+                    .replacingOccurrences(of: "@\(key).stamp", with: file.stamp)
+            }
+            execute(script)
+        }
+    }
+
+    func execute(_ sql: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK, file: file, line: line)
     }
 }

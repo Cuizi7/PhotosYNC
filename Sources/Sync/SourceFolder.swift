@@ -3,12 +3,16 @@ import Foundation
 struct DirectoryPage {
     var files = [SourceFile]()
     var folders = [URL]()
-    var errors = [String: String]()
+    var errors = [Issue]()
 }
 
 struct SyncProblem: LocalizedError {
     let errorDescription: String?
-    init(_ message: String) { errorDescription = message }
+    let code: Issue.Code
+    init(_ message: String, code: Issue.Code = .other) {
+        errorDescription = message
+        self.code = code
+    }
 }
 
 private func statOf(_ url: URL) throws -> stat {
@@ -70,25 +74,62 @@ struct SourceFolder: Codable, Hashable, Identifiable, Sendable {
 
     func check() throws { try root.requireDirectory() }
 
-    func list(_ folder: URL) async throws -> DirectoryPage {
+    func checkReadable() throws {
+        try check()
+        guard let stream = opendir(root.path) else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { closedir(stream) }
+        errno = 0
+        if readdir(stream) == nil, errno != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
+    func list(_ folder: URL, reads: SourceReads = SourceReads()) async throws -> DirectoryPage {
+        try await describeEntries(entryURLs(in: folder, reads: reads), reads: reads)
+    }
+
+    func entryURLs(in folder: URL, reads: SourceReads) async throws -> [URL] {
         let location = folder.sourceURL
         guard location.pathComponents.starts(with: root.pathComponents) else { throw SyncProblem("目录超出来源范围") }
-        try location.requireDirectory()
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey, .isRegularFileKey]
-        let entries = try FileManager.default.contentsOfDirectory(at: location, includingPropertiesForKeys: Array(keys),
-                                                                  options: [.skipsHiddenFiles])
+        // Enumerate names first. An SMB stat for one entry can itself stall.
+        return try await reads.directory(id, at: location.path) { progress in
+            try location.requireDirectory()
+            guard let stream = opendir(location.path) else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { closedir(stream) }
+            var entries = [URL]()
+            while true {
+                try Task.checkCancellation()
+                errno = 0
+                guard let entry = readdir(stream) else {
+                    if errno != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                    return entries
+                }
+                progress()
+                let name = withUnsafeBytes(of: entry.pointee.d_name) {
+                    FileManager.default.string(withFileSystemRepresentation: $0.baseAddress!.assumingMemoryBound(to: CChar.self),
+                                               length: Int(entry.pointee.d_namlen))
+                }
+                if !name.hasPrefix(".") { entries.append(location.appendingPathComponent(name, isDirectory: false)) }
+            }
+        }
+    }
+
+    func describeEntries(_ entries: [URL], reads: SourceReads) async throws -> DirectoryPage {
         var page = DirectoryPage()
         for entry in entries {
-            try Task.checkCancellation()
             do {
-                let values = try entry.resourceValues(forKeys: keys)
-                guard values.isSymbolicLink != true, values.isPackage != true else { continue }
-                if values.isDirectory == true {
-                    page.folders.append(entry)
-                } else if values.isRegularFile == true, let kind = MediaKind.of(entry) {
-                    page.files.append(try SourceFile(folder: self, url: entry, kind: kind))
+                let (folder, file) = try await reads.attributes(id, at: entry.path) { () -> (URL?, SourceFile?) in
+                    let values = try entry.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey,
+                                                                    .isRegularFileKey, .isHiddenKey])
+                    guard values.isSymbolicLink != true, values.isPackage != true, values.isHidden != true else {
+                        return (nil, nil)
+                    }
+                    if values.isDirectory == true { return (entry, nil) }
+                    guard values.isRegularFile == true, let kind = MediaKind.of(entry) else { return (nil, nil) }
+                    return (nil, try SourceFile(folder: self, url: entry, kind: kind))
                 }
-            } catch { page.errors[entry.path] = error.localizedDescription }
+                if let folder { page.folders.append(folder) }
+                if let file { page.files.append(file) }
+            } catch is CancellationError { throw CancellationError() }
+            catch { page.errors.append(Issue(stage: .read, path: entry.path, error: error)) }
         }
         return page
     }
@@ -102,6 +143,7 @@ struct SourceFile: Hashable, Codable, Sendable {
     let stamp: String
 
     var name: String { url.lastPathComponent }
+    var byteCount: Int { Int(stamp.prefix { $0 != "/" }) ?? 0 }
     var fileKey: String { url.path }
 
     init(folder: SourceFolder, url: URL, kind: MediaKind) throws {
@@ -130,7 +172,7 @@ struct SourceFile: Hashable, Codable, Sendable {
 extension MediaKind {
     static func of(_ url: URL) -> Self? {
         switch url.pathExtension.lowercased() {
-        case "jpg", "jpeg", "jpe", "png", "tiff", "tif", "heic", "heif", "gif", "webp", "bmp", "avif", "jp2", "jxl":
+        case "jpg", "jpeg", "jpe", "png", "heic", "heif", "gif", "webp", "bmp", "avif", "jp2", "jxl":
             return .photo
         case "mov", "mp4", "m4v", "avi", "mpg", "mpeg", "mts", "m2ts", "3gp", "3g2", "dv", "webm", "mkv", "wmv":
             return .video

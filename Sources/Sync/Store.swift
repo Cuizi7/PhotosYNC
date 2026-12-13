@@ -15,6 +15,9 @@ final class Store: @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private var statements: [String: OpaquePointer] = [:]
     private var writing = false
+    private var removalSubmitted = false
+    var awaitingRemoval: Bool { lock.withLock { removalSubmitted } }
+    func markRemovalSubmitted() { lock.withLock { removalSubmitted = true } }
 
     // Multiple rounds can share a Store while an old PhotoKit callback is late.
     func acquireWrite() -> Bool {
@@ -25,7 +28,12 @@ final class Store: @unchecked Sendable {
         }
     }
 
-    func releaseWrite() { lock.withLock { writing = false } }
+    func releaseWrite() {
+        lock.withLock {
+            writing = false
+            removalSubmitted = false
+        }
+    }
 
     init(at url: URL, onClose: @escaping () -> Void = {}) throws {
         self.onClose = onClose
@@ -185,6 +193,44 @@ final class Store: @unchecked Sendable {
             ON CONFLICT DO UPDATE SET stamp=excluded.stamp,skipReason=excluded.skipReason
             WHERE stamp!=excluded.stamp OR skipReason IS NOT excluded.skipReason
             """, [.text(file.sourceID), .text(file.relativePath), .text(file.stamp), .text(skipped)])
+    }
+
+    // Import history survives reindexing. The v1 database also stores verified
+    // content and direct replacement relationships in the analysis table.
+    func forEachImport(_ body: (String, String, String) throws -> Void) throws {
+        try execute("SELECT sourceID,relativePath,successStamp,successID FROM files WHERE successID IS NOT NULL") { row in
+            let path = URL(fileURLWithPath: row.text(0)!, isDirectory: true).appendingPathComponent(row.text(1)!).path
+            try body(path, row.text(2)!, row.text(3)!)
+        }
+    }
+
+    func confirmContent(_ path: String, version: String) throws {
+        try execute("""
+            UPDATE analysis SET rule='confirmed-sha256-v1' WHERE key=? AND revision=?
+            AND representation='original' AND kind='content' AND rule='sha256-v1'
+            """, [.text(path), .text(version)])
+    }
+
+    func saveUpgrade(_ upgrade: PhotoUpgrade, target: String) throws {
+        let key = Value.text("asset:" + target)
+        if upgrade.old.isEmpty {
+            try execute("DELETE FROM analysis WHERE key=? AND kind='upgrade'", [key])
+        } else {
+            try execute("""
+                INSERT OR REPLACE INTO analysis VALUES(?,'original','upgrade',NULL,'upgrade-v1',?,NULL,NULL,NULL)
+                """, [key, .blob(try JSONEncoder().encode(upgrade))])
+        }
+    }
+
+    func upgrades() throws -> [String: PhotoUpgrade] {
+        var result = [String: PhotoUpgrade]()
+        try execute("SELECT key,payload FROM analysis WHERE kind='upgrade' AND rule='upgrade-v1'") { row in
+            guard let key = row.text(0), key.hasPrefix("asset:"), let data = row.data(1) else {
+                throw StorageError("替代照片记录不完整")
+            }
+            result[String(key.dropFirst(6))] = try JSONDecoder().decode(PhotoUpgrade.self, from: data)
+        }
+        return result
     }
 
     func pair(_ id: String) throws -> PairRecord? {

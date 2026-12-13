@@ -1,161 +1,437 @@
+import AppKit
 import XCTest
 
-final class Switch: @unchecked Sendable {
-    private let lock = NSLock()
-    private var active = true
-    func on() -> Bool { lock.withLock { active } }
-    func off() { lock.withLock { active = false } }
-}
-
-final class RoundTests: XCTestCase {
-    var disk: FixtureDirectory!
-    var store: Store!
-    let fake = FakeLibrary()
-    let encoder = VisualEncoder(modelURL: Fixtures.model)
-    var source: SourceFolder!
-    var other: SourceFolder!
-
-    override func setUpWithError() throws {
-        disk = try FixtureDirectory()
-        store = try Store(at: disk.database)
-        source = SourceFolder(try disk.directory("a"))
-        other = SourceFolder(try disk.directory("b"))
-        try store.setSources([source, other])
+final class RoundTests: SyncTestCase {
+    func testExcludedFormatsNeverReachPhotosEvenWithAnAllowedSuffix() async throws {
+        for ext in ["TIF", "tiff", "psd", "DNG", "ARW", "cr3"] { try disk.put("a/same." + ext) }
+        let jpeg = source.root.appendingPathComponent("same.jpg")
+        try FileManager.default.copyItem(at: Fixtures.samples.appendingPathComponent("images/cc-06-1-tone.jpg"), to: jpeg)
+        try disk.put("a/live.heic", "paired.heic")
+        try disk.put("a/live.mov", "paired.mov")
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: Fixtures.original("plain.jpg"))))
+        let tiff = try XCTUnwrap(bitmap.tiffRepresentation)
+        try tiff.write(to: source.root.appendingPathComponent("renamed.jpg"))
+        for pass in 0...1 {
+            let result = await scan()
+            XCTAssertTrue(result.issues.isEmpty)
+            XCTAssertEqual(result.imported, pass == 0 ? 3 : 0)
+            XCTAssertEqual(fake.writes.flatMap { $0 }.sorted(), ["live.heic", "live.mov", "same.jpg"])
+        }
     }
 
-    private func round() -> SyncRound { SyncRound(store: store, library: fake, encoder: encoder) }
-
-    func testPhaseOrder() async throws {
+    func testProgressPrecedesFirstImportAndDeletionDoesNotReimport() async throws {
+        fake.add("above.mov", id: "anchor")
         try disk.put("a/x.heic", "paired.heic")
         try disk.put("a/end.mov", "paired.mov")
-        fake.add("above.mov", id: "other")
-        var phases = [ProgressSnapshot.Stage]()
-        var earlyWrites = 0
-        let state = await round().run(sources: [source]) { snapshot in
-            if snapshot.stage != phases.last { phases.append(snapshot.stage) }
-            if snapshot.stage == .library { earlyWrites += self.fake.physicalWrites }
+        var indexed = false
+        let result = await scan { snapshot in
+            if snapshot.stage == .library {
+                XCTAssertTrue(self.fake.writes.isEmpty)
+                if snapshot.checked == 1 && snapshot.total == 1 { indexed = true }
+            }
         }
-        XCTAssertEqual(phases, [.library, .sources, .completion])
-        XCTAssertEqual(earlyWrites, 0)
-        XCTAssertEqual(state.phase, .complete)
+        XCTAssertTrue(indexed)
+        XCTAssertEqual(result.imported, 2)
+        XCTAssertEqual(result.targets, 1)
         XCTAssertEqual(fake.writes, [["x.heic", "end.mov"]])
-        XCTAssertEqual(state.imported, 2)
-        fake.items["created-0"] = nil
-        _ = await round().run(sources: [source])
+        let target = try XCTUnwrap(fake.items.values.first { $0.asset.live })
+        fake.items[target.asset.id] = nil
+        try store.setSources([])
+        try store.setSources([source])
+        try await restart()
+        let next = await scan(try store.sources())
+        XCTAssertEqual(next.imported, 0)
         XCTAssertEqual(fake.physicalWrites, 1)
     }
 
-    func testBlockedNAS() async throws {
+    func testOneBlockedRootCannotDelayAHealthyRoot() async throws {
         try disk.put("b/healthy.mov", "above.mov")
-        let (stream, gate) = AsyncStream<Void>.makeStream()
-        defer { gate.finish() }
-        let wrote = expectation(description: "healthy root saved")
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        let wrote = expectation(description: "healthy root saved while the other root waits")
         fake.beforeCallback = { wrote.fulfill() }
         let first = source.id
-        let reader = SyncRound(store: store, library: fake, encoder: encoder, listing: { folder, url in
-            if folder.id == first { for await _ in stream {} }
+        let run = SyncRound(store: store, library: fake, encoder: encoder, listing: { folder, url in
+            if folder.id == first { for await _ in gate.stream {} }
             return try await folder.list(url)
         })
-        let running = Task { await reader.run(sources: [source, other]) }
+        let running = Task { await run.run(sources: [source, other]) }
         await fulfillment(of: [wrote], timeout: 3)
+        gate.continuation.finish()
+        let report = await running.value
         XCTAssertEqual(fake.writes, [["healthy.mov"]])
-        gate.finish()
-        _ = await running.value
+        XCTAssertEqual(report.sources.map(\.processed), [0, 1])
     }
 
-    func testTwoBusyRoots() async throws {
+    // Keep files distinct in tests whose contract requires independent writes.
+    private func distinctMovie(_ path: String, marker: UInt8) throws -> URL {
+        let url = try disk.put(path, "above.mov")
+        try (Data(contentsOf: url) + Data([marker])).write(to: url)
+        return url
+    }
+
+    func testRootLossChildFailureAndBadFileAreReportedSeparately() async throws {
         for i in 0..<12 {
-            try disk.put("a/alpha-\(i).mov", "above.mov")
-            try disk.put("b/beta-\(i).mov", "above.mov")
+            _ = try distinctMovie("a/alpha-\(i).mov", marker: UInt8(i))
+            _ = try distinctMovie("b/beta-\(i).mov", marker: UInt8(i + 12))
         }
         let offline = SourceFolder(disk.root.appendingPathComponent("offline"))
         try disk.put("a/corrupt.jpg", "corrupt.heic")
         _ = try disk.directory("b/forbidden")
-        let round = SyncRound(store: store, library: fake, encoder: encoder, listing: { source, url in
+        let run = SyncRound(store: store, library: fake, encoder: encoder, listing: { folder, url in
             if url.lastPathComponent == "forbidden" { throw POSIXError(.EACCES) }
-            return try await source.list(url)
+            return try await folder.list(url)
         })
-        let result = await round.run(sources: [source, other, offline])
+        let result = await run.run(sources: [source, other, offline])
         XCTAssertEqual(result.imported, 24)
-        XCTAssertEqual(result.issues.filter { $0.stage == .root }.count, 1)
-        XCTAssertEqual(result.issues.filter { $0.stage == .directory }.count, 1)
-        XCTAssertEqual(result.issues.filter { $0.stage == .read }.count, 1)
+        XCTAssertEqual(Set(result.issues.map(\.stage)), [.root, .directory, .read])
+        XCTAssertEqual(result.sources.map(\.state), [.finished, .finished, .offline])
         XCTAssertEqual(result.processed, result.discovered)
-        XCTAssertNotEqual(result.phase, .complete)
+        XCTAssertEqual(result.phase, .waiting)
     }
 
-    func testSameRoundDuplicate() async throws {
-        try disk.put("a/first.jpg")
-        try disk.put("a/second.jpg")
-        let first = await round().run(sources: [source])
-        XCTAssertEqual(fake.physicalWrites, 1)
-        XCTAssertEqual(first.skipped, 1)
-        XCTAssertEqual(first.imported, 1)
-        fake.items.removeAll()
-        _ = await round().run(sources: [source])
-        XCTAssertEqual(fake.physicalWrites, 1)
+    func testSystemDirectoryTimeoutDoesNotClaimThatTheRootIsOffline() async throws {
+        let round = SyncRound(store: store, library: fake, encoder: encoder, listing: { _, _ in
+            throw POSIXError(.ETIMEDOUT)
+        })
+        let snapshot = await round.run(sources: [source])
+        XCTAssertEqual(snapshot.sources.first?.state, .stalled)
+        XCTAssertEqual(snapshot.issues.map(\.code), [.sourceTimeout])
+        XCTAssertEqual(snapshot.issues.map(\.stage), [.stalled])
     }
 
-    func testSkipDoesNotBecomeReceipt() async throws {
-        fake.add("plain.jpg", id: "external")
-        try disk.put("a/renamed.jpg")
-        let first = await round().run(sources: [source])
-        XCTAssertEqual(first.skipped, 1)
-        fake.items.removeAll()
-        _ = await round().run(sources: [source])
-        XCTAssertEqual(fake.writes, [["renamed.jpg"]])
-    }
-
-    func testLateDiscoveryAfterDisable() async throws {
-        let flag = Switch()
-        try disk.put("a/late.mov", "above.mov")
-        let scan = SyncRound(store: store, library: fake, encoder: encoder, allowed: flag.on) { folder, url in
-            let page = try await folder.list(url)
-            flag.off()
-            return page
-        }
-        let result = await scan.run(sources: [source])
-        XCTAssertEqual(result.phase, .paused)
-        XCTAssertEqual(fake.physicalWrites, 0)
-    }
-
-    func testPhysicalReadRemainsOccupied() async throws {
-        let timer = Switch()
-        let reads = SourceReads(clock: { timer.on() ? 0 : 31 })
-        let holder = AsyncStream<Void>.makeStream()
-        let entered = expectation(description: "operation ended")
-        let scan = SyncRound(store: store, library: fake, encoder: encoder, reads: reads, listing: { _, _ in
-            timer.off()
-            await withCheckedContinuation { (completion: CheckedContinuation<Void, Never>) in
+    func testReadTimeoutIsNotOfflineAndDoesNotStartASecondPhysicalRead() async throws {
+        let url = try disk.put("a/original.mov", "above.mov")
+        let file = try SourceFile(folder: source, url: url, kind: .video)
+        let lock = NSLock()
+        var seconds = 0.0
+        let reads = SourceReads(clock: { lock.withLock { seconds } })
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        let ended = expectation(description: "physical read returned")
+        let blocked = SyncRound(store: store, library: fake, encoder: encoder, reads: reads, listing: { _, _ in
+            lock.withLock { seconds = 40 }
+            await withCheckedContinuation { continuation in
                 Task.detached {
-                    for await _ in holder.stream {}
-                    completion.resume()
-                    entered.fulfill()
+                    for await _ in gate.stream {}
+                    continuation.resume()
+                    ended.fulfill()
                 }
             }
             return DirectoryPage()
         })
-        let result = await scan.run(sources: [source])
-        XCTAssertEqual(result.phase, .waiting)
-        XCTAssertEqual(reads.occupied, 1)
-        holder.continuation.finish()
-        await fulfillment(of: [entered], timeout: 2)
-    }
-
-    func testCrossSourcePairAndInterruptedCatalog() async throws {
-        try disk.put("a/photo.heic", "paired.heic")
-        try disk.put("b/motion.mov", "paired.mov")
-        fake.catalogFailure = SyncProblem("no permission")
-        let interrupted = await round().run(sources: [source, other])
-        XCTAssertEqual(interrupted.phase, .action)
+        let result = await blocked.run(sources: [source])
+        XCTAssertEqual(result.issues.map(\.code), [.sourceTimeout])
+        let again = SyncRound(store: store, library: fake, encoder: encoder, reads: reads, listing: { _, _ in
+            XCTFail("A timed-out physical read still owns this root")
+            return DirectoryPage()
+        })
+        let busy = await again.run(sources: [source])
+        XCTAssertEqual(busy.issues.map(\.code), [.sourceBusy])
+        XCTAssertEqual(busy.sources.first?.state, .stalled)
+        let writer = LibraryWriter(store, fake, reads: reads)
+        do {
+            _ = try await writer.create(Import(files: [file], video: Resource(url)), allowed: { true })
+            XCTFail("A previously discovered file still needs admission before submission")
+        } catch let failure as SyncProblem {
+            XCTAssertEqual(failure.code, .sourceBusy)
+        }
         XCTAssertTrue(fake.writes.isEmpty)
-        fake.catalogFailure = nil
-        _ = await round().run(sources: [source, other])
-        XCTAssertEqual(fake.items.count, 1)
-        XCTAssertTrue(fake.items.values.first?.asset.live == true)
+        gate.continuation.finish()
+        await fulfillment(of: [ended], timeout: 2)
     }
 
-    func testModelUnavailableOnlyHoldsOrdinaryImages() async throws {
+    func testUnchangedReadFailureBacksOffAndAReplacementCanRunImmediately() async throws {
+        let path = try disk.put("a/damaged.jpg", "corrupt.heic")
+        var now: TimeInterval = 0
+        let reads = SourceReads(clock: { now })
+        func run() async -> ProgressSnapshot {
+            await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
+        }
+        let broken = await run()
+        XCTAssertEqual(broken.issues.first?.code, .invalidMedia)
+        now += 60
+        try disk.put("a/still-healthy.mov", "above.mov")
+        let deferred = await run()
+        XCTAssertEqual(deferred.issues.first?.code, .fileBackoff)
+        XCTAssertEqual(deferred.imported, 1)
+        XCTAssertEqual(deferred.sources.first?.state, .finished)
+        now += 1800
+        let retry = await run()
+        XCTAssertEqual(retry.issues.first?.code, .invalidMedia)
+        now += 1800
+        let longer = await run()
+        XCTAssertEqual(longer.issues.first?.code, .fileBackoff)
+        try Data(contentsOf: Fixtures.original("plain.jpg")).write(to: path, options: .atomic)
+        let fixed = await run()
+        XCTAssertEqual(fixed.phase, .complete)
+        XCTAssertEqual(fixed.imported, 1)
+        XCTAssertEqual(fake.physicalWrites, 2)
+    }
+
+    func testStalledFileCannotStopItsSiblingOrRestartWhileStillOpen() async throws {
+        try disk.put("a/plain.jpg")
+        try disk.put("a/second.heic", "paired.heic")
+        let lock = NSLock()
+        var seconds = 0.0
+        var blocked: String?
+        let gate = DispatchSemaphore(value: 0)
+        let returned = expectation(description: "old physical read returned")
+        defer { gate.signal() }
+        let reads = SourceReads(clock: { lock.withLock { seconds } }, openImage: { file, _ in
+            if lock.withLock({ blocked == nil }) {
+                lock.withLock { blocked = file.name; seconds += 31 }
+                if gate.wait(timeout: .now() + 5) == .timedOut { XCTFail("healthy sibling was blocked") }
+                returned.fulfill()
+            } else if file.name == lock.withLock({ blocked }) {
+                XCTFail("a second physical read started for the stuck file")
+            }
+            return Resource(file.url)
+        })
+        func run() async -> ProgressSnapshot {
+            await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
+        }
+        let first = await run()
+        XCTAssertEqual(first.sources.first?.state, .finished)
+        XCTAssertEqual(first.processed, 2)
+        XCTAssertEqual(first.issues.map(\.stage), [.read])
+        XCTAssertEqual(first.issues.first?.code, .fileTimeout)
+        XCTAssertEqual(first.imported, 1)
+        lock.withLock { seconds += 3600 }
+        let repeated = await run()
+        XCTAssertEqual(repeated.issues.first?.code, .fileBusy)
+        XCTAssertEqual(fake.physicalWrites, 1)
+        gate.signal()
+        await fulfillment(of: [returned], timeout: 2)
+        try await restart()
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
+    func testProgressingImageCanOutlastDeadlineWithoutChangingTheSource() async throws {
+        let url = try disk.put("a/progressive.jpg")
+        let data = try Data(contentsOf: url) + Data(count: 4 << 20)
+        try data.write(to: url)
+        let lock = NSLock()
+        var seconds = 0.0
+        var temporary: URL?
+        let reads = SourceReads(clock: { lock.withLock { seconds } }, openImage: { file, progress in
+            let input = try SourceReads.copyImage(file) {
+                lock.withLock { seconds += 12 }
+                progress()
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            temporary = input.url
+            XCTAssertEqual(try Data(contentsOf: input.url), data)
+            return input
+        })
+        let result = await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
+        XCTAssertEqual(result.phase, .complete)
+        XCTAssertGreaterThan(lock.withLock { seconds }, 30, "The slow transfer must actually outlast the deadline")
+        XCTAssertEqual(fake.writes, [["progressive.jpg"]])
+        XCTAssertEqual(try Data(contentsOf: url), data)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(temporary).path))
+    }
+
+    func testLargeDirectoryReportsWorkBeforeEveryImageIsRead() async throws {
+        let count = 24
+        for i in 0..<count { try disk.put("a/\(i).jpg") }
+        let lock = NSLock()
+        var opened = 0
+        let reads = SourceReads(openImage: { file, _ in
+            lock.withLock { opened += 1 }
+            return Resource(file.url)
+        })
+        var partial = false
+        let result = await SyncRound(store: store, library: fake, encoder: encoder, reads: reads)
+            .run(sources: [source]) { state in
+                if state.processed > 0 && lock.withLock({ opened < count }) { partial = true }
+            }
+        XCTAssertTrue(partial)
+        XCTAssertEqual(result.discovered, count)
+        XCTAssertEqual(result.processed, count)
+        XCTAssertEqual(result.imported, 1)
+        XCTAssertEqual(result.skipped, count - 1)
+    }
+
+    func testUnavailableMemberCannotShrinkAKnownLivePhotoGroup() async throws {
+        try disk.put("a/first.jpg", "paired.jpg")
+        try disk.put("a/later.jpg", "paired.jpg")
+        try disk.put("a/pair.mov", "paired.mov")
+        let limited = await scan(budget: 1)
+        XCTAssertTrue(limited.cleanup.isEmpty)
+        XCTAssertTrue(fake.writes.isEmpty)
+        try disk.put("a/healthy.mov", "above.mov")
+        let lock = NSLock()
+        var now = 0.0
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let reads = SourceReads(clock: { lock.withLock { now } }, openImage: { file, _ in
+            if file.name == "later.jpg" {
+                lock.withLock { now += 31 }
+                if gate.wait(timeout: .now() + 8) == .timedOut { XCTFail("stalled file blocked the scan") }
+            }
+            return Resource(file.url)
+        })
+        for _ in 0..<2 {
+            let result = await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
+            XCTAssertEqual(fake.writes, [["healthy.mov"]])
+            XCTAssertEqual(result.processed, result.discovered)
+            XCTAssertEqual(result.issues.first?.stage, .read)
+        }
+    }
+
+    func testHealthyRootsCanFinishWhileAnEarlierReadIsStillOutstanding() async throws {
+        let lock = NSLock()
+        var seconds: TimeInterval = 0
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let reads = SourceReads(clock: { lock.withLock { seconds } }, openImage: { file, _ in
+            lock.withLock { seconds += 31 }
+            if release.wait(timeout: .now() + 10) == .timedOut { XCTFail("Healthy roots stalled") }
+            return Resource(file.url)
+        })
+        try disk.put("a/stuck.jpg")
+        let first = await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
+        XCTAssertEqual(first.issues.map(\.code), [.fileTimeout])
+        XCTAssertTrue(fake.writes.isEmpty)
+
+        let folders = try (0..<7).map { i -> SourceFolder in
+            let file = try distinctMovie("folder-\(i)/clip-\(i).mov", marker: UInt8(i))
+            return SourceFolder(file.deletingLastPathComponent())
+        }
+        let next = SyncRound(store: store, library: fake, encoder: encoder, reads: reads, listing: { folder, url in
+            // Make the healthy directory reads overlap with the previous physical read.
+            try await Task.sleep(for: .milliseconds(200))
+            return try await folder.list(url)
+        })
+        let result = await next.run(sources: folders)
+        XCTAssertEqual(result.phase, .complete)
+        XCTAssertEqual(result.sources.map(\.state), folders.map { _ in .finished })
+        XCTAssertEqual(Set(fake.writes.flatMap { $0 }), Set(folders.indices.map { "clip-\($0).mov" }))
+        XCTAssertEqual(result.imported, folders.count)
+    }
+
+    func testUnsearchableDirectoryEntriesRecoverWithoutReimportingHealthyFiles() async throws {
+        // Read permission allows enumeration. Without search permission, individual attributes fail.
+        let parent = try disk.directory("a/restricted")
+        _ = try distinctMovie("a/restricted/delayed.mov", marker: 1)
+        try disk.put("a/healthy.mov", "above.mov")
+        let fm = FileManager.default
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path) }
+        try fm.setAttributes([.posixPermissions: 0o400], ofItemAtPath: parent.path)
+        var now: TimeInterval = 0
+        let reads = SourceReads(clock: { now })
+        func run() async -> ProgressSnapshot {
+            await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
+        }
+        let partial = await run()
+        XCTAssertEqual(partial.phase, .waiting)
+        XCTAssertEqual(partial.sources.first?.state, .finished)
+        XCTAssertEqual(fake.writes, [["healthy.mov"]])
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+        now += 60
+        let deferred = await run()
+        XCTAssertEqual(deferred.issues.map(\.code), [.fileBackoff])
+        XCTAssertEqual(deferred.imported, 0)
+        now += 1740
+        let retried = await run()
+        XCTAssertEqual(retried.phase, .complete)
+        XCTAssertEqual(fake.writes, [["healthy.mov"], ["delayed.mov"]])
+    }
+
+    func testDisabledSourceCannotSubmitLateResults() async throws {
+        let enabled = Switch()
+        try disk.put("a/late.mov", "above.mov")
+        let run = SyncRound(store: store, library: fake, encoder: encoder, allowed: enabled.on, listing: { folder, url in
+            let page = try await folder.list(url)
+            enabled.off()
+            return page
+        })
+        let result = await run.run(sources: [source])
+        XCTAssertEqual(result.phase, .paused)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testSuccessfulImportAndVisualSkipHaveDifferentLifetimes() async throws {
+        fake.add("plain.jpg", id: "external")
+        try disk.put("a/first.jpg")
+        try disk.put("a/second.jpg")
+        let skipped = await scan()
+        XCTAssertEqual(skipped.skipped, 2)
+        fake.items.removeAll()
+        let nowMissing = await scan()
+        XCTAssertEqual(nowMissing.imported, 1)
+        XCTAssertEqual(nowMissing.skipped, 1)
+        fake.items.removeAll()
+        try await restart()
+        let next = await scan()
+        XCTAssertEqual(next.imported, 0)
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
+    func testChangedImportedFileReportsSkipWithoutWaitingOrReimporting() async throws {
+        let url = try disk.put("a/source.jpg")
+        let first = await scan()
+        XCTAssertEqual(first.imported, 1)
+        try Data(contentsOf: Fixtures.original("paired.jpg")).write(to: url, options: .atomic)
+        try await restart()
+        let result = await scan()
+        XCTAssertEqual(result.phase, .partial)
+        XCTAssertEqual(result.skipped, 1)
+        XCTAssertEqual(result.sources.first?.previous, 1)
+        XCTAssertEqual(result.retryCount, 0)
+        XCTAssertEqual(result.issues.map(\.path), [source.root.appendingPathComponent("source.jpg").path])
+        XCTAssertEqual(result.imported, 0)
+
+        let missing = SourceFolder(disk.root.appendingPathComponent("offline"))
+        let mixed = await scan([source, missing])
+        XCTAssertEqual(mixed.phase, .waiting)
+        XCTAssertEqual(mixed.skipped, 1)
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
+    func testTemporaryResourcePressureRetriesWithoutChangingTheFileOrBudget() async throws {
+        try disk.put("a/photo.jpg")
+        try disk.put("a/clip.mov", "above.mov")
+        var pressure: MediaError? = .memoryBusy
+        let reads = SourceReads(openImage: { file, _ in
+            if let pressure { throw pressure }
+            return Resource(file.url)
+        })
+        func run() async -> ProgressSnapshot {
+            await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
+        }
+        for error in [MediaError.memoryBusy, .spaceBusy] {
+            pressure = error
+            let busy = await run()
+            XCTAssertEqual(busy.phase, .waiting)
+            XCTAssertEqual(busy.limited, 0)
+            XCTAssertEqual(busy.sources.first?.state, .finished)
+            XCTAssertEqual(fake.writes, [["clip.mov"]])
+        }
+        pressure = nil
+        let result = await run()
+        XCTAssertEqual(result.phase, .complete)
+        XCTAssertEqual(fake.writes, [["clip.mov"], ["photo.jpg"]])
+    }
+
+    func testSourceBudgetCanBeRaisedWithoutResettingHistory() async throws {
+        try disk.put("a/large.jpg")
+        for _ in 0..<2 {
+            let limited = await scan(budget: 1)
+            XCTAssertEqual(limited.phase, .partial)
+            XCTAssertEqual(limited.limited, 1)
+            XCTAssertEqual(limited.retryCount, 0)
+            XCTAssertTrue(fake.writes.isEmpty)
+        }
+        let ready = await scan()
+        XCTAssertEqual(ready.imported, 1)
+        let repeated = await scan()
+        XCTAssertEqual(repeated.sources.first?.previous, 1)
+        XCTAssertEqual(repeated.imported, 0)
+    }
+
+    func testModelFailureStillAllowsVideoAndNativePair() async throws {
         try disk.put("a/new.jpg")
         try disk.put("a/x.heic", "paired.heic")
         try disk.put("a/x.mov", "paired.mov")
@@ -163,141 +439,74 @@ final class RoundTests: XCTestCase {
         let unavailable = VisualEncoder(modelURL: disk.root.appendingPathComponent("missing.mlmodelc"))
         let result = await SyncRound(store: store, library: fake, encoder: unavailable).run(sources: [source, other])
         XCTAssertEqual(result.phase, .action)
-        XCTAssertTrue(fake.writes.contains(["x.heic", "x.mov"]))
-        XCTAssertTrue(fake.writes.contains(["normal.mov"]))
-        XCTAssertFalse(fake.writes.contains(["new.jpg"]))
+        XCTAssertEqual(Set(fake.writes), [["x.heic", "x.mov"], ["normal.mov"]])
     }
 
-    func testExistingNativeIsNotReopenedEveryRound() async throws {
-        fake.add("paired.jpg", id: "native", paired: "paired.mov")
-        try disk.put("a/p.jpg", "paired.jpg")
-        try disk.put("a/p.mov", "paired.mov")
-        let first = await round().run(sources: [source])
-        XCTAssertEqual(first.skipped, 2)
-        fake.reads = []
-        let next = await round().run(sources: [source])
-        XCTAssertEqual(next.skipped, 2)
-        XCTAssertTrue(fake.reads.isEmpty)
-        XCTAssertTrue(fake.writes.isEmpty)
-    }
-
-    func testDisjointCatalogRequiresReviewBeforeAnyWrite() async throws {
-        for n in 0..<8 { fake.add("above.mov", id: "anchor-\(n)") }
-        _ = await round().run(sources: [source])
+    func testUnreadableSwitchedOrRevokedLibraryCannotAuthorizeWrites() async throws {
+        for n in 0..<4 { fake.add("above.mov", id: "anchor-\(n)") }
+        _ = await scan()
+        try disk.put("a/new.mov", "above.mov")
+        fake.catalogFailure = SyncProblem("no permission")
+        let unavailable = await scan()
+        XCTAssertEqual(unavailable.phase, .action)
+        fake.catalogFailure = nil
+        fake.add("paired.jpg", id: "other")
+        fake.readFailure = LibraryUnavailable(errorDescription: "revoked")
+        let revoked = await scan()
+        XCTAssertEqual(revoked.phase, .action)
+        fake.readFailure = nil
         fake.items.removeAll()
         fake.add("above.mov", id: "unrelated")
-        try disk.put("a/new-video.mov", "above.mov")
-        let changed = await round().run(sources: [source])
-        XCTAssertEqual(changed.phase, .action)
+        let switched = await scan()
+        XCTAssertEqual(switched.phase, .action)
         XCTAssertTrue(fake.writes.isEmpty)
     }
 
-    func testRevocationDuringIndexStopsAllSubmissions() async throws {
-        fake.add("paired.jpg", id: "library")
-        fake.readFailure = LibraryUnavailable(errorDescription: "授权已撤销")
-        try disk.put("a/camera.mov", "above.mov")
-        let result = await round().run(sources: [source])
-        XCTAssertEqual(result.phase, .action)
-        XCTAssertTrue(fake.writes.isEmpty)
-    }
-
-    func testVideoSourceNameSurvivesPhotosRenameInSameRound() async throws {
-        fake.reportedName = "clock.mov"
-        try disk.put("a/other.mov", "above.mov")
-        try disk.put("a/nested/other.mov", "above.mov")
-
-        let result = await round().run(sources: [source])
-        XCTAssertEqual(result.phase, .complete)
-        XCTAssertEqual(result.imported, 1)
-        XCTAssertEqual(result.skipped, 1)
-    }
-
-    func testNextVideoInBatchSeesNameReturnedByPhotos() async throws {
-        fake.reportedName = "clock.mov"
-        try disk.put("a/other.mov", "above.mov")
+    func testSourceAndPhotosVideoNamesAreBothRecognizedAcrossScans() async throws {
+        // Either name may be encountered first. Photos reports the other.
+        fake.reportedName = { $0 == "source.mov" ? "clock.mov" : "source.mov" }
+        try disk.put("a/source.mov", "above.mov")
+        try disk.put("a/nested/source.mov", "above.mov")
         try disk.put("a/clock.mov", "above.mov")
-        let scan = SyncRound(store: store, library: fake, encoder: encoder) { folder, url in
-            var page = try await folder.list(url)
-            // SourceScan consumes the last job first. Save other.mov before checking clock.mov.
-            page.files.sort { $0.name < $1.name }
-            return page
-        }
-        let result = await scan.run(sources: [source])
-        XCTAssertEqual(result.phase, .complete)
-        XCTAssertEqual(result.skipped, 1)
-        XCTAssertEqual(fake.writes, [["other.mov"]])
-    }
-
-    func testVideoSourceAndLibraryNamesBothMatchAfterReopening() async throws {
-        fake.reportedName = "clock.mov"
-        try disk.put("a/Clock.mov", "above.mov")
-        let first = await round().run(sources: [source])
+        let first = await scan()
         XCTAssertEqual(first.imported, 1)
-
-        store = nil
-        store = try Store(at: disk.database)
-        fake.reportedName = nil
-        try disk.put("b/Clock.mov", "above.mov")
-        try disk.put("b/nested/clock.mov", "above.mov")
-        try disk.put("b/another/CLOCK.mov", "above.mov")
-        let result = await round().run(sources: [other])
-        XCTAssertEqual(result.phase, .complete)
-        XCTAssertEqual(result.skipped, 2)
-        XCTAssertEqual(result.imported, 1)
-        XCTAssertEqual(fake.writes, [["Clock.mov"], ["CLOCK.mov"]])
-    }
-
-    func testVideoSourceNameDoesNotOverrideConflictingCaptureTimes() async throws {
-        for (folder, second) in [(source!, Int64(10)), (other!, Int64(11))] {
-            let url = try disk.put(folder.root.lastPathComponent + "/other.mov", "above.mov")
-            let file = try SourceFile(folder: folder, url: url, kind: .video)
-            try store.saveInfo(MediaInfo(kind: .video, second: second),
-                               key: file.fileKey, part: .original, version: file.stamp)
+        XCTAssertEqual(first.skipped, 2)
+        try await restart()
+        fake.reportedName = { $0 }
+        for (i, name) in ["source.mov", "clock.mov", "CLOCK.mov"].enumerated() {
+            _ = try distinctMovie("b/\(i)/\(name)", marker: UInt8(i))
         }
-        fake.reportedName = "clock.mov"
-        let first = await round().run(sources: [source])
-        let second = await round().run(sources: [other])
-        XCTAssertEqual(first.imported, 1)
-        XCTAssertEqual(second.imported, 1)
-        XCTAssertEqual(second.skipped, 0)
+        let next = await scan([other])
+        XCTAssertEqual(next.imported, 1)
+        XCTAssertEqual(next.skipped, 2)
+        XCTAssertEqual(fake.physicalWrites, 2)
+        XCTAssertEqual(fake.writes.last, ["CLOCK.mov"])
     }
 
-    func testLongMoviesCompareMetadataWhenNamesCollide() async throws {
+    func testLongVideosAreFetchedOnlyForNameCollisions() async throws {
         fake.add("above.mov", id: "long")
-        fake.items["long"]?.asset.duration = 11
-        _ = await round().run(sources: [source])
-        XCTAssertTrue(fake.reads.isEmpty)
+        fake.items["long"]?.asset.duration = 10.001
+        fake.add("equal.mov", id: "boundary")
+        fake.items["boundary"]?.asset.duration = 10
+        fake.add("below.mov", id: "unknown")
+        fake.items["unknown"]?.asset.duration = 0
+        _ = await scan()
+        XCTAssertEqual(Set(fake.reads.map(\.id)), ["boundary", "unknown"])
+        fake.reads.removeAll()
         try disk.put("a/above.mov", "above.mov")
-        _ = await round().run(sources: [source])
-        XCTAssertEqual(fake.reads.map(\.id), ["long"])
+        let result = await scan()
+        XCTAssertEqual(result.skipped, 1)
         XCTAssertTrue(fake.writes.isEmpty)
-        _ = await round().run(sources: [source])
-        XCTAssertEqual(fake.reads.count, 1)
+        let fetched = fake.reads.count
+        _ = await scan()
+        XCTAssertGreaterThan(fetched, 0)
+        XCTAssertEqual(fake.reads.count, fetched)
     }
+}
 
-    func testSubmissionCannotBypassBlockedSourceAfterDiscovery() async throws {
-        let url = try disk.put("a/original.mov", "above.mov")
-        let discovered = try await source.list(source.root)
-        let input = try XCTUnwrap(discovered.files.first)
-        let reads = SourceReads()
-        let held = AsyncStream<Void>.makeStream()
-        let blocked = expectation(description: "physical read held after discovery")
-        let root = source.id
-        let operation = Task {
-            try await reads.perform(root) {
-                blocked.fulfill()
-                for await _ in held.stream {}
-            }
-        }
-        await fulfillment(of: [blocked], timeout: 2)
-        let scan = SyncRound(store: store, library: fake, encoder: encoder, reads: reads)
-        let request = Import(files: [input], video: Resource(url))
-        _ = try? await scan.writer.create(request, allowed: { true })
-        XCTAssertTrue(fake.writes.isEmpty)
-        XCTAssertEqual(reads.occupied, 1)
-        held.continuation.finish()
-        _ = try await operation.value
-        _ = try await scan.writer.create(request, allowed: { true })
-        XCTAssertEqual(fake.physicalWrites, 1)
-    }
+private final class Switch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = true
+    func on() -> Bool { lock.withLock { active } }
+    func off() { lock.withLock { active = false } }
 }

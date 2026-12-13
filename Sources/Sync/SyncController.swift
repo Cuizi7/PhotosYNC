@@ -1,11 +1,24 @@
 import Foundation
 import Combine
 
-enum Trigger { case start, manual, timer, wake, recovered }
+enum Trigger: String { case start, manual, timer, wake, recovered, cleanup }
 
 final class RunPermit: @unchecked Sendable {
     private let lock = NSLock()
     private var open = true
+    let id: String
+    let cleanup: [CleanupGroup]
+    let confirmingEdits: Bool
+    let submittedRemoval: () -> Void
+    let lateSettlement: (Intent, Outcome) -> Void
+    init(id: String, cleanup: [CleanupGroup], confirmingEdits: Bool = false, submittedRemoval: @escaping () -> Void,
+         lateSettlement: @escaping (Intent, Outcome) -> Void) {
+        self.id = id
+        self.cleanup = cleanup
+        self.confirmingEdits = confirmingEdits
+        self.submittedRemoval = submittedRemoval
+        self.lateSettlement = lateSettlement
+    }
     func allowed() -> Bool { lock.withLock { open } }
     func stop() { lock.withLock { open = false } }
 }
@@ -16,6 +29,7 @@ final class SyncController: ObservableObject {
     @Published private(set) var snapshot = ProgressSnapshot()
     @Published private(set) var sources = [SourceFolder]()
     @Published private(set) var budget = 2 << 30
+    @Published private(set) var cleanupNotice: String?
     private(set) var active: Task<Void, Never>?
     private(set) var queued = false
     private(set) var paused = false
@@ -50,7 +64,23 @@ final class SyncController: ObservableObject {
 
     deinit { timer?.cancel(); active?.cancel() }
 
+    var canClean: Bool {
+        !paused && active == nil && snapshot.pending == nil && !snapshot.cleanup.isEmpty
+    }
+
+    func clean(_ groups: [CleanupGroup], confirmingEdits: Bool = false) {
+        guard canClean, groups == snapshot.cleanup else { return }
+        guard confirmingEdits || !groups.contains(where: { $0.old.contains(where: \.edited) }) else { return }
+        cleanupNotice = nil
+        start(.cleanup, cleanup: groups, confirmingEdits: confirmingEdits)
+    }
+
     func request(_ reason: Trigger) {
+        guard reason != .cleanup else { return }
+        start(reason, cleanup: [])
+    }
+
+    private func start(_ reason: Trigger, cleanup: [CleanupGroup], confirmingEdits: Bool = false) {
         guard !paused else { return }
         if reason == .timer || reason == .wake {
             guard now() >= due else { return }
@@ -60,33 +90,60 @@ final class SyncController: ObservableObject {
             return
         }
         timer?.cancel()
-        let token = RunPermit()
+        let roundID = UUID().uuidString
+        let token = RunPermit(id: roundID, cleanup: cleanup, confirmingEdits: confirmingEdits, submittedRemoval: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.permit?.id == roundID, !self.paused else { return }
+                self.snapshot.waitForWrite(.removal, submitted: true)
+            }
+        }) { [weak self, log] intent, outcome in
+            try? log?.settled(intent, outcome: outcome, round: roundID)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if intent.kind == .removal {
+                    if case .rejected(let message) = outcome { self.cleanupNotice = "清理未完成 · " + message }
+                    else { self.cleanupNotice = "系统已确认清理" }
+                }
+                if !self.paused { self.request(.manual) }
+            }
+        }
         let started = now()
         due = started.addingTimeInterval(1800)
         permit = token
-        let previous = snapshot.issues.filter { $0.stage == .root }
-        snapshot = ProgressSnapshot(issues: previous)
+        let prior = snapshot
+        let previous = prior.issues.filter(\.isSourceNotice)
+        snapshot = ProgressSnapshot(issues: previous, cleanup: prior.cleanup)
         let folders = sources
         let memory = budget
         let report = Reporter { [weak self] update in
             guard let self, self.permit === token, token.allowed() else { return }
+            if reason == .cleanup && self.snapshot.pending == .removal { return }
             var merged = update
-            for offline in previous where !merged.issues.contains(where: { $0.id == offline.id }) {
-                merged.issues.append(offline)
-            }
+            merged.cleanup = prior.cleanup
+            merged.carryUnconfirmedNotices(previous)
             self.snapshot = merged
         }
 
         active = Task { [weak self, run] in
-            let result = await run(folders, memory, token, report.send)
+            var result = await run(folders, memory, token, report.send)
             guard let self, self.permit === token else { return }
             self.active = nil
             self.permit = nil
-            if token.allowed() { self.snapshot = result }
+            if result.pending != nil {
+                result.cleanup = prior.cleanup
+                result.carryUnconfirmedNotices(previous)
+            }
+            if token.allowed() {
+                self.snapshot = result
+                if reason == .cleanup, result.pending == nil {
+                    self.cleanupNotice = result.message
+                    self.queued = true
+                }
+            }
             if let log = self.log {
                 let elapsed = self.now().timeIntervalSince(started)
                 Task.detached(priority: .utility) {
-                    try? log.append(result, round: UUID().uuidString, elapsed: elapsed)
+                    try? log.append(result, round: roundID, elapsed: elapsed, trigger: reason)
                 }
             }
             if self.queued {
@@ -113,7 +170,7 @@ final class SyncController: ObservableObject {
         permit?.stop()
         active?.cancel()
         let enabled = Set(sources.filter(\.enabled).map(\.id))
-        snapshot.issues.removeAll { $0.stage == .root && !enabled.contains($0.path) }
+        snapshot.issues.removeAll { $0.isSourceNotice && !enabled.contains($0.path) }
         request(.manual)
     }
 
@@ -138,7 +195,7 @@ final class SyncController: ObservableObject {
     private func schedule() {
         guard automatic, !paused else { return }
         if due <= now() { due = now().addingTimeInterval(1800) }
-        let offline = snapshot.issues.filter { $0.stage == .root }.map(\.path)
+        let offline = snapshot.recoveryRoots
         let delay = min(due.timeIntervalSince(now()), offline.isEmpty ? 1800 : 60)
         timer?.cancel()
         timer = Task { [weak self, probes] in
@@ -151,17 +208,25 @@ final class SyncController: ObservableObject {
             for path in offline {
                 let folder = SourceFolder(URL(fileURLWithPath: path, isDirectory: true))
                 let recovered = try? await probes.perform(path) {
-                    try folder.check()
-                    _ = try FileManager.default.contentsOfDirectory(atPath: path)
+                    try folder.checkReadable()
                     return true
                 }
                 guard !Task.isCancelled, !self.paused else { return }
                 if recovered == true {
+                    self.snapshot.issues.removeAll { $0.isSourceNotice && $0.path == path }
                     self.request(.recovered)
                     return
                 }
             }
             self.schedule()
+        }
+    }
+}
+
+private extension ProgressSnapshot {
+    mutating func carryUnconfirmedNotices(_ previous: [Issue]) {
+        for notice in previous where !sources.contains(where: { $0.sourceID == notice.path && $0.state != .checking }) {
+            issues.append(notice)
         }
     }
 }
@@ -172,13 +237,19 @@ private final class Reporter {
     private var deadline = Date.distantPast
     private var stage: ProgressSnapshot.Stage?
     private var knownTotal = false
+    private var unchecked = 0
+    private var hasMessage = false
     private let deliver: @MainActor (ProgressSnapshot) -> Void
 
     init(deliver: @escaping @MainActor (ProgressSnapshot) -> Void) { self.deliver = deliver }
 
     func send(_ update: ProgressSnapshot) {
         let now = Date()
-        guard stage != update.stage || knownTotal != (update.total != nil) || now >= deadline else { return }
+        let remaining = update.sources.reduce(0) { $0 + ($1.state == .checking ? 1 : 0) }
+        guard stage != update.stage || unchecked != remaining || knownTotal != (update.total != nil)
+            || hasMessage != (update.message != nil) || now >= deadline else { return }
+        hasMessage = update.message != nil
+        unchecked = remaining
         stage = update.stage
         knownTotal = update.total != nil
         deadline = now.addingTimeInterval(0.25)

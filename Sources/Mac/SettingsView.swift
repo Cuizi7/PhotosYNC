@@ -13,6 +13,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 16) {
             if session.access == .authorized {
                 SummaryView(state: controller.snapshot)
+                CleanupLink(session: session, controller: controller)
                 Divider()
                 folders
                 if !controller.snapshot.issues.isEmpty { diagnostics }
@@ -51,6 +52,9 @@ struct SettingsView: View {
         }
         .padding(22).frame(width: 550, alignment: .leading)
         .background(Color(nsColor: .windowBackgroundColor))
+        .sheet(item: $session.review) { selection in
+            CleanupReview(session: session, groups: selection.groups)
+        }
         .onAppear { session.refreshSystemState() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             session.refreshSystemState()
@@ -97,7 +101,7 @@ struct SettingsView: View {
                 }.frame(height: CGFloat(min(4, controller.sources.count)) * 49)
                     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
             }
-            Text("来源只读。启用后自动补齐 Live Photo，核对原件后清理被替代的旧项。\n新版不迁移旧记录，可能重新导入。")
+            Text("来源只读。跳过 TIFF、PSD 和 RAW。自动补齐 Live Photo，清理由你发起。\n新版不迁移旧记录，可能重新导入。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -145,5 +149,111 @@ struct SettingsView: View {
                 } catch { session.notice = error.localizedDescription }
             }
         }
+    }
+}
+
+struct CleanupLink: View {
+    @ObservedObject var session: DesktopSession
+    @ObservedObject var controller: SyncController
+
+    var body: some View {
+        if let notice = controller.cleanupNotice {
+            Text(notice).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        if controller.snapshot.cleanupCount > 0 {
+            HStack {
+                Label("\(controller.snapshot.cleanupCount) 个旧项目可清理", systemImage: "list.bullet.rectangle")
+                Spacer()
+                Button("查看…") { session.showCleanup() }.buttonStyle(.link)
+            }
+        }
+    }
+}
+
+struct CleanupReview: View {
+    @ObservedObject var session: DesktopSession
+    @ObservedObject var controller: SyncController
+    let groups: [CleanupGroup]
+    @Environment(\.dismiss) private var dismiss
+    @State private var showEditConfirmation = false
+
+    init(session: DesktopSession, groups: [CleanupGroup]) {
+        self.session = session
+        self.controller = session.controller
+        self.groups = groups
+    }
+
+    private func description(_ asset: Asset, in group: CleanupGroup) -> String {
+        guard let detail = group.details[asset.id] else { return asset.name }
+        let size = ByteCountFormatter.string(fromByteCount: Int64(detail.bytes), countStyle: .file)
+        return "\(asset.name)  ·  \(detail.width) × \(detail.height)  ·  \(size)"
+    }
+
+    private var canSubmit: Bool {
+        !session.demo && session.access == .authorized && controller.canClean && groups == controller.snapshot.cleanup
+    }
+
+    private func submit(confirmingEdits: Bool = false) {
+        guard canSubmit else { return }
+        controller.clean(groups, confirmingEdits: confirmingEdits)
+        dismiss()
+    }
+
+    var body: some View {
+        let changed = groups != controller.snapshot.cleanup
+        let count = groups.reduce(0) { $0 + $1.old.count }
+        let editedCount = groups.reduce(0) { $0 + $1.old.filter(\.edited).count }
+        VStack(alignment: .leading, spacing: 14) {
+            Text("核对可清理的旧项目").font(.title3.bold())
+            Text("仅从系统图库删除列出的项目，来源文件保持原样。删除后可能丢失标题等信息。")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if groups.contains(where: { $0.old.contains(where: \.live) }) {
+                Label("实况副本的动作或声音可能不同。删除后只保留选中版本的动作和声音。", systemImage: "exclamationmark.triangle")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if editedCount > 0 {
+                Label("\(editedCount) 个旧项目带有编辑记录，清理会删除这些记录。", systemImage: "exclamationmark.triangle")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(groups) { group in
+                        let target = group.target
+                        Label("\(target.live ? "保留实况照片" : "保留照片")  \(description(target, in: group))",
+                              systemImage: target.live ? "livephoto" : "photo").font(.headline)
+                        ForEach(group.old) { item in
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(item.live ? "删除实况照片" : (item.kind == .photo ? "删除照片" : "删除视频")).foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(description(item, in: group)).textSelection(.enabled)
+                                    if item.edited {
+                                        Text("将丢失编辑记录").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }.padding(.leading, 22)
+                        }
+                        Divider()
+                    }
+                }.padding(12)
+            }.frame(height: min(300, CGFloat(groups.count * 50 + count * 26 + editedCount * 18)))
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
+            HStack {
+                if changed { Text("列表已更新，请重新查看").foregroundStyle(.secondary) }
+                else if !controller.canClean { Text("同步中、暂停或等待确认时无法清理").foregroundStyle(.secondary) }
+                Spacer()
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("清理 \(count) 项", role: .destructive) {
+                    if editedCount > 0 { showEditConfirmation = true }
+                    else { submit() }
+                }.disabled(!canSubmit)
+            }
+        }.padding(20).frame(width: 510)
+            .background(Color(nsColor: .windowBackgroundColor))
+            .alert("删除编辑记录？", isPresented: $showEditConfirmation) {
+                Button("返回核对", role: .cancel) {}
+                Button("确认清理", role: .destructive) { submit(confirmingEdits: true) }.disabled(!canSubmit)
+            } message: {
+                Text("将从系统图库清理 \(count) 个项目，其中 \(editedCount) 个项目的编辑记录会一并删除。")
+            }
     }
 }
