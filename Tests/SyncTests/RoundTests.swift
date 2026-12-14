@@ -2,6 +2,20 @@ import AppKit
 import XCTest
 
 final class RoundTests: SyncTestCase {
+    func testLosingTheRootDuringVideoComparisonEnablesRecoveryProbes() async throws {
+        fake.add("above.mov", id: "existing")
+        try disk.put("a/same.mov", "above.mov")
+        let disconnected = disk.root.appendingPathComponent("unmounted")
+        let sync = SyncRound(store: store, library: fake, encoder: encoder, listing: { folder, url in
+            let page = try await folder.list(url)
+            try FileManager.default.moveItem(at: folder.root, to: disconnected)
+            return page
+        })
+        let result = await sync.run(sources: [source])
+        XCTAssertEqual(result.recoveryRoots, [source.id])
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
     func testExcludedFormatsNeverReachPhotosEvenWithAnAllowedSuffix() async throws {
         for ext in ["TIF", "tiff", "psd", "DNG", "ARW", "cr3"] { try disk.put("a/same." + ext) }
         let jpeg = source.root.appendingPathComponent("same.jpg")
@@ -98,6 +112,51 @@ final class RoundTests: SyncTestCase {
         XCTAssertEqual(snapshot.sources.first?.state, .stalled)
         XCTAssertEqual(snapshot.issues.map(\.code), [.sourceTimeout])
         XCTAssertEqual(snapshot.issues.map(\.stage), [.stalled])
+    }
+
+    func testPreciseRetryAllowsSlowFirstTrackButRestoresTheNormalDeadline() async throws {
+        let url = try disk.put("a/video.mov", "above.mov")
+        let file = try SourceFile(folder: source, url: url, kind: .video)
+        let lock = NSLock()
+        var seconds = 0.0
+        let reads = SourceReads(clock: { lock.withLock { seconds } })
+        try await reads.perform(file, for: .metadata) { progress in
+            lock.withLock { seconds += 1 }
+            reads.beginPreciseTiming(file)
+            lock.withLock { seconds += 56 }
+            try await Task.sleep(for: .milliseconds(400))
+            progress()
+        }
+        do {
+            try await reads.perform(file, for: .metadata) { progress in
+                reads.beginPreciseTiming(file)
+                progress()
+                lock.withLock { seconds += 31 }
+                try await Task.sleep(for: .seconds(1))
+            }
+            XCTFail("Stalled metadata after the first track must time out")
+        } catch let failure as SyncProblem {
+            XCTAssertEqual(failure.code, .fileTimeout)
+        }
+    }
+
+    func testPreciseRetryStillTimesOutAtTwoMinutes() async throws {
+        let url = try disk.put("a/video.mov", "above.mov")
+        let file = try SourceFile(folder: source, url: url, kind: .video)
+        let lock = NSLock()
+        var seconds = 0.0
+        let reads = SourceReads(clock: { lock.withLock { seconds } })
+        do {
+            try await reads.perform(file, for: .metadata) { _ in
+                reads.beginPreciseTiming(file)
+                lock.withLock { seconds += 120 }
+                try await Task.sleep(for: .seconds(1))
+            }
+            XCTFail("A stuck retry must not keep the round waiting")
+        } catch let failure as SyncProblem {
+            XCTAssertEqual(failure.code, .fileTimeout)
+            XCTAssertTrue(failure.localizedDescription.contains("120"))
+        }
     }
 
     func testReadTimeoutIsNotOfflineAndDoesNotStartASecondPhysicalRead() async throws {

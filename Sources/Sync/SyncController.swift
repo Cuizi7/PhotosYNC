@@ -1,7 +1,7 @@
 import Foundation
 import Combine
 
-enum Trigger: String { case start, manual, timer, wake, recovered, cleanup }
+enum Trigger: String { case start, manual, added, timer, wake, recovered, cleanup }
 
 final class RunPermit: @unchecked Sendable {
     private let lock = NSLock()
@@ -31,7 +31,6 @@ final class SyncController: ObservableObject {
     @Published private(set) var budget = 2 << 30
     @Published private(set) var cleanupNotice: String?
     private(set) var active: Task<Void, Never>?
-    private(set) var queued = false
     private(set) var paused = false
     let store: Store
     let run: Run
@@ -41,7 +40,7 @@ final class SyncController: ObservableObject {
 
     private var permit: RunPermit?
     private(set) var timer: Task<Void, Never>?
-    private var due = Date.distantPast
+    private var scanSchedule = ScanSchedule()
     private let probes: SourceReads
     private let automatic: Bool
     static let budgets = [512, 1024, 2048, 4096, 8192].map { $0 << 20 }
@@ -82,13 +81,9 @@ final class SyncController: ObservableObject {
 
     private func start(_ reason: Trigger, cleanup: [CleanupGroup], confirmingEdits: Bool = false) {
         guard !paused else { return }
-        if reason == .timer || reason == .wake {
-            guard now() >= due else { return }
-        }
-        if active != nil {
-            if reason == .manual || reason == .recovered { queued = true }
-            return
-        }
+        let started = now()
+        guard let (folders, unscanned) = scanSchedule.begin(reason, at: started, running: active != nil,
+                                                           sources: sources) else { return }
         timer?.cancel()
         let roundID = UUID().uuidString
         let token = RunPermit(id: roundID, cleanup: cleanup, confirmingEdits: confirmingEdits, submittedRemoval: { [weak self] in
@@ -107,13 +102,14 @@ final class SyncController: ObservableObject {
                 if !self.paused { self.request(.manual) }
             }
         }
-        let started = now()
-        due = started.addingTimeInterval(1800)
         permit = token
         let prior = snapshot
-        let previous = prior.issues.filter(\.isSourceNotice)
-        snapshot = ProgressSnapshot(issues: previous, cleanup: prior.cleanup)
-        let folders = sources
+        let previous = prior.issues.filter { issue in
+            if issue.isSourceNotice { return true }
+            return unscanned.contains { issue.path.hasPrefix($0.id + "/") }
+        }
+        snapshot = ProgressSnapshot(cleanup: prior.cleanup)
+        snapshot.addIssues(previous)
         let memory = budget
         let report = Reporter { [weak self] update in
             guard let self, self.permit === token, token.allowed() else { return }
@@ -134,29 +130,42 @@ final class SyncController: ObservableObject {
                 result.carryUnconfirmedNotices(previous)
             }
             if token.allowed() {
-                self.snapshot = result
+                var visible = result
+                if reason == .added && result.pending == nil {
+                    visible.carryUnconfirmedNotices(previous)
+                    if visible.phase == .complete || visible.phase == .partial {
+                        visible.finishScan(modelAvailable: true)
+                    }
+                }
+                self.snapshot = visible
                 if reason == .cleanup, result.pending == nil {
                     self.cleanupNotice = result.message
-                    self.queued = true
+                    self.scanSchedule.queueFullScan()
                 }
             }
+            let finished = self.now()
             if let log = self.log {
-                let elapsed = self.now().timeIntervalSince(started)
+                let elapsed = finished.timeIntervalSince(started)
                 Task.detached(priority: .utility) {
                     try? log.append(result, round: roundID, elapsed: elapsed, trigger: reason)
                 }
             }
-            if self.queued {
-                self.queued = false
-                self.request(.manual)
+            if let next = self.scanSchedule.finish(reason, at: finished, automatic: self.automatic) {
+                self.request(next)
             } else { self.schedule() }
         }
     }
 
     func setSources(_ folders: [SourceFolder]) throws {
         try store.setSources(folders)
+        let old = sources
         sources = folders
-        settingsChanged()
+        if folders.count > old.count && zip(old, folders).allSatisfy({ $0.id == $1.id && $0.enabled == $1.enabled }) {
+            guard !paused else { return }
+            if scanSchedule.addSources(folders.dropFirst(old.count), running: active != nil) { request(.added) }
+        } else {
+            settingsChanged()
+        }
     }
 
     func setBudget(_ bytes: Int) throws {
@@ -176,7 +185,7 @@ final class SyncController: ObservableObject {
 
     func pause() {
         paused = true
-        queued = false
+        scanSchedule.clearPending()
         permit?.stop()
         timer?.cancel()
         active?.cancel()
@@ -194,14 +203,13 @@ final class SyncController: ObservableObject {
 
     private func schedule() {
         guard automatic, !paused else { return }
-        if due <= now() { due = now().addingTimeInterval(1800) }
         let offline = snapshot.recoveryRoots
-        let delay = min(due.timeIntervalSince(now()), offline.isEmpty ? 1800 : 60)
+        let delay = scanSchedule.checkDelay(at: now(), hasOfflineSources: !offline.isEmpty)
         timer?.cancel()
         timer = Task { [weak self, probes] in
-            do { try await Task.sleep(for: .seconds(max(1, delay))) } catch { return }
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard let self, !self.paused, self.active == nil else { return }
-            if self.now() >= self.due {
+            if self.scanSchedule.isDue(at: self.now()) {
                 self.request(.timer)
                 return
             }
@@ -223,11 +231,69 @@ final class SyncController: ObservableObject {
     }
 }
 
+private struct ScanSchedule {
+    private static let interval: TimeInterval = 1800
+    private var due = Date.distantPast
+    private var additions = Set<String>()
+    private var queued = false
+
+    func isDue(at date: Date) -> Bool { date >= due }
+
+    func checkDelay(at date: Date, hasOfflineSources: Bool) -> TimeInterval {
+        max(1, min(due.timeIntervalSince(date), hasOfflineSources ? 60 : Self.interval))
+    }
+
+    mutating func queueFullScan() { queued = true }
+
+    mutating func clearPending() {
+        queued = false
+        additions.removeAll()
+    }
+
+    mutating func addSources(_ folders: ArraySlice<SourceFolder>, running: Bool) -> Bool {
+        additions.formUnion(folders.lazy.filter(\.enabled).map(\.id))
+        return !running && !additions.isEmpty
+    }
+
+    mutating func begin(_ reason: Trigger, at date: Date, running: Bool,
+                        sources: [SourceFolder]) -> (folders: [SourceFolder], unscanned: [SourceFolder])? {
+        if reason == .timer || reason == .wake {
+            guard isDue(at: date) else { return nil }
+        }
+        if running {
+            if reason == .manual || reason == .recovered { queueFullScan() }
+            return nil
+        }
+
+        if reason != .added || due == .distantPast { due = date.addingTimeInterval(Self.interval) }
+        if reason == .added {
+            let folders = sources.filter { additions.contains($0.id) }
+            let unscanned = sources.filter { !additions.contains($0.id) }
+            additions.removeAll()
+            return (folders, unscanned)
+        }
+        // Cleanup leaves pending additions for its follow-up scan.
+        if reason != .cleanup { additions.removeAll() }
+        return (sources, [])
+    }
+
+    mutating func finish(_ reason: Trigger, at date: Date, automatic: Bool) -> Trigger? {
+        // A full scan covers the timer tick it runs past. A focused scan still owes the full scan.
+        if reason != .added && isDue(at: date) { due = date.addingTimeInterval(Self.interval) }
+        if queued {
+            queued = false
+            return .manual
+        }
+        if reason == .added && automatic && isDue(at: date) { return .timer }
+        return additions.isEmpty ? nil : .added
+    }
+}
+
 private extension ProgressSnapshot {
     mutating func carryUnconfirmedNotices(_ previous: [Issue]) {
-        for notice in previous where !sources.contains(where: { $0.sourceID == notice.path && $0.state != .checking }) {
-            issues.append(notice)
-        }
+        addIssues(previous.filter { notice in
+            !sources.contains(where: { $0.sourceID == notice.path && $0.state != .checking })
+        })
     }
 }
 

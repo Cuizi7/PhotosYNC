@@ -50,8 +50,8 @@ final class MediaTests: XCTestCase {
             try movie.write(to: url)
             let duration = try await AVURLAsset(url: url).load(.duration)
             XCTAssertEqual(duration.seconds, 100 / Double(scale), accuracy: 0.0001)
-            let ordinary = try await Media.inspect(url, kind: .video) {}
-            let native = try await Media.inspect(url, kind: .video, native: true) {}
+            let ordinary = try await Media.inspect(url, kind: .video, progress: {})
+            let native = try await Media.inspect(url, kind: .video, native: true, progress: {})
             XCTAssertEqual(ordinary.liveID, scale == 10 ? id : nil)
             XCTAssertEqual(native.liveID, id)
         }
@@ -65,7 +65,7 @@ final class MediaTests: XCTestCase {
         try movie.write(to: url, options: [])
 
         var received = false
-        let source = try await Media.inspect(url, kind: .video) { received = true }
+        let source = try await Media.inspect(url, kind: .video, progress: { received = true })
         XCTAssertTrue(received)
         XCTAssertTrue(source.hasAudio)
         XCTAssertNil(source.liveID)
@@ -78,7 +78,7 @@ final class MediaTests: XCTestCase {
             let url = Fixtures.original(name)
             let direct = try await Media.inspect(url, kind: .video)
             var received = false
-            let withProgress = try await Media.inspect(url, kind: .video) { received = true }
+            let withProgress = try await Media.inspect(url, kind: .video, progress: { received = true })
             XCTAssertEqual(withProgress, direct, name)
             XCTAssertTrue(received, name)
         }
@@ -87,9 +87,9 @@ final class MediaTests: XCTestCase {
     func testMovieInspectionStopsWhenCancelledDuringProgress() async throws {
         let url = Fixtures.original("paired.mov")
         let read = Task {
-            try await Media.inspect(url, kind: .video) {
+            try await Media.inspect(url, kind: .video, progress: {
                 withUnsafeCurrentTask { $0?.cancel() }
-            }
+            })
         }
         do {
             _ = try await read.value

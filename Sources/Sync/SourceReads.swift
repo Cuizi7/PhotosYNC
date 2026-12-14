@@ -12,8 +12,14 @@ final class SourceReads: @unchecked Sendable {
         let delay: TimeInterval
     }
 
+    private struct Activity {
+        let since: TimeInterval
+        var limit: TimeInterval = 30
+        func overdue(at now: TimeInterval) -> Bool { now - since >= limit }
+    }
+
     private let lock = NSLock()
-    private var activity = [String: TimeInterval]()
+    private var activity = [String: Activity]()
     private var failures = [String: Failure]()
     private let clock: () -> TimeInterval
     let openImage: (SourceFile, @escaping () -> Void) throws -> Resource
@@ -25,7 +31,14 @@ final class SourceReads: @unchecked Sendable {
     }
 
     private func progressed(_ key: String) {
-        lock.withLock { if activity[key] != nil { activity[key] = clock() } }
+        lock.withLock { if activity[key] != nil { activity[key] = Activity(since: clock()) } }
+    }
+
+    // AVFoundation reports no progress until the precise scan returns its first track.
+    func beginPreciseTiming(_ file: SourceFile) {
+        lock.withLock {
+            if activity[file.fileKey] != nil { activity[file.fileKey] = Activity(since: clock(), limit: 120) }
+        }
     }
 
     func perform<T>(_ root: String, operation: @escaping () async throws -> T) async throws -> T {
@@ -68,7 +81,9 @@ final class SourceReads: @unchecked Sendable {
                             operation: @escaping () async throws -> T) async throws -> T {
         let prior = lock.withLock { failures[key] }
         let now = clock()
-        if let prior, prior.stamp == stamp, prior.retry > now {
+        // Checking a cached digest's file version does not retry a failed parser.
+        let validatingDigest = purpose == .validation && prior?.operation == .metadata
+        if let prior, prior.stamp == stamp, prior.retry > now, !validatingDigest {
             let minutes = Int(ceil((prior.retry - now) / 60))
             let hint = stamp == nil ? "暂时无法读取文件属性" : "文件读取失败"
             let change = stamp == nil ? "" : "，文件变化后可提前重试"
@@ -98,12 +113,12 @@ final class SourceReads: @unchecked Sendable {
             guard activity[key] == nil else { throw SyncProblem("等待上次文件读取结束", code: .fileBusy) }
             let now = clock()
             if activity.count >= 4 {
-                guard activity.values.contains(where: { now - $0 < 30 }) else {
+                guard activity.values.contains(where: { !$0.overdue(at: now) }) else {
                     throw SyncProblem("等待仍未返回的读取结束", code: .sourceBusy)
                 }
                 return false
             }
-            activity[key] = now
+            activity[key] = Activity(since: now)
             return true
         }
     }
@@ -123,10 +138,13 @@ final class SourceReads: @unchecked Sendable {
         let timeout = Task {
             while !Task.isCancelled {
                 try await Task.sleep(for: .milliseconds(250))
-                let overdue = lock.withLock { activity[key].map { clock() - $0 >= 30 } ?? false }
-                if overdue {
+                let limit = lock.withLock { () -> TimeInterval? in
+                    guard let read = activity[key], read.overdue(at: clock()) else { return nil }
+                    return read.limit
+                }
+                if let limit {
                     let problem = key == root ? SyncProblem("目录读取超时，等待恢复", code: .sourceTimeout)
-                        : SyncProblem("文件读取 30 秒无进展，已暂缓此文件", code: .fileTimeout)
+                        : SyncProblem("文件读取 \(Int(limit)) 秒无进展，已暂缓此文件", code: .fileTimeout)
                     continuation.yield(.failure(problem))
                     continuation.finish()
                     return

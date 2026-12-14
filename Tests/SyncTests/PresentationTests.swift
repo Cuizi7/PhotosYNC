@@ -13,8 +13,7 @@ final class PresentationTests: XCTestCase {
         XCTAssertTrue(state.activity.contains("3,420 / 98,761"))
         XCTAssertEqual(try XCTUnwrap(state.fraction), 3420.0 / 98761, accuracy: 0.0001)
         state.stage = .sources
-        state.discovered = 60
-        state.processed = 13
+        state.sources = [SourceProgress(sourceID: "/Examples", discovered: 60, processed: 13)]
         XCTAssertFalse(state.activity.contains("%"))
         XCTAssertTrue(state.activity.contains("13"))
         state.stage = .completion
@@ -33,6 +32,22 @@ final class PresentationTests: XCTestCase {
         XCTAssertEqual(status.sourceStatus("/Volumes/BB"), "1 项文件问题")
     }
 
+    func testProgressNamesOneSourceOrReportsTheNumberOfSources() {
+        var state = ProgressSnapshot(phase: .syncing, stage: .sources, sources: [
+            SourceProgress(sourceID: "/Volumes/home/Vacation", discovered: 18, processed: 12, imported: 2)
+        ])
+        XCTAssertTrue(state.activity.contains("Vacation"))
+        XCTAssertTrue(state.activity.contains("12"))
+        XCTAssertFalse(state.activity.contains("/Volumes"))
+        state.targets = 1
+        XCTAssertTrue(state.headline.contains("新增 1 项"))
+        state.sources.append(SourceProgress(sourceID: "/Volumes/home/Other"))
+        XCTAssertTrue(state.activity.contains("2 个来源"))
+        state.stage = .idle
+        state.phase = .complete
+        XCTAssertTrue(state.activity.contains("2 个来源"))
+    }
+
     func testSettingsAndDemoIsolation() async throws {
         var attempts = 0
         let demo = try DesktopSession.open(arguments: ["--demo"]) {
@@ -46,6 +61,21 @@ final class PresentationTests: XCTestCase {
         let settings = SettingsView(session: demo)
         XCTAssertFalse(demo.login)
         for theme in [ColorScheme.light, .dark] {
+            let recent = ProgressSnapshot(phase: .complete, stage: .idle, targets: 18, sources: [
+                SourceProgress(sourceID: "/Volumes/NAS/旅行照片", discovered: 18, processed: 18, imported: 18)
+            ])
+            try render(SummaryView(state: recent).frame(width: 320).padding().background(Color(nsColor: .windowBackgroundColor)),
+                       name: "new-source", theme: theme)
+            let total = ProgressSnapshot(phase: .syncing, stage: .sources, targets: 18, decisions: ["原件内容相同": 10468],
+                                         sources: [
+                                            SourceProgress(sourceID: "/1", discovered: 14_787, processed: 9_945, previous: 13, skipped: 9927),
+                                            SourceProgress(sourceID: "/2", discovered: 24, processed: 24, skipped: 24),
+                                            SourceProgress(sourceID: "/3", discovered: 1222, processed: 1222, previous: 702, skipped: 520)
+                                         ] + recent.sources)
+            try render(SummaryView(state: total).frame(width: 320).padding().background(Color(nsColor: .windowBackgroundColor)),
+                       name: "all-sources", theme: theme)
+            try render(SummaryView(state: total, detailed: true).frame(width: 506).padding().background(Color(nsColor: .windowBackgroundColor)),
+                       name: "counts", theme: theme)
             try render(menu, name: "menu", theme: theme)
             try render(settings, name: "settings", theme: theme)
             try render(CleanupReview(session: demo, groups: demo.controller.snapshot.cleanup),

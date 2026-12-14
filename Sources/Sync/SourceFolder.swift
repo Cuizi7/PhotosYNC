@@ -143,6 +143,7 @@ struct SourceFile: Hashable, Codable, Sendable {
     let stamp: String
 
     var name: String { url.lastPathComponent }
+    var isMOV: Bool { kind == .video && url.pathExtension.lowercased() == "mov" }
     var byteCount: Int { Int(stamp.prefix { $0 != "/" }) ?? 0 }
     var fileKey: String { url.path }
 

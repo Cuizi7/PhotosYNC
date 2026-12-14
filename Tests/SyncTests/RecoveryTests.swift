@@ -3,6 +3,64 @@ import SQLite3
 import AppKit
 
 final class RecoveryTests: SyncTestCase {
+    func testRecoveringAnEarlierSaveDoesNotAddItemsToAnEmptySource() async throws {
+        try disk.put("a/video.mov", "above.mov")
+        fake.result = .unknown
+        let interrupted = await scan()
+        XCTAssertEqual(interrupted.pending, .create)
+        fake.add("above.mov", id: try XCTUnwrap(fake.lastPlaceholder))
+        fake.result = nil
+        let result = await scan([other])
+        XCTAssertEqual(result.recovered, 1)
+        XCTAssertEqual(result.processed, 0)
+        XCTAssertEqual(result.imported, 0)
+        XCTAssertEqual(result.targets, 0)
+        XCTAssertEqual(result.sources.first?.imported, 0)
+        XCTAssertTrue(result.headline.contains("无新增"))
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
+    func testRecoveryAndNewSaveAreCountedSeparately() async throws {
+        try disk.put("a/first.mov", "above.mov")
+        fake.result = .unknown
+        _ = await scan()
+        fake.add("above.mov", id: try XCTUnwrap(fake.lastPlaceholder))
+        fake.result = nil
+        try disk.put("b/new.jpg")
+        let result = await scan([other])
+        XCTAssertEqual(result.recovered, 1)
+        XCTAssertEqual(result.imported, 1)
+        XCTAssertEqual(result.targets, 1)
+        XCTAssertEqual(result.sources.first?.imported, 1)
+        XCTAssertTrue(result.headline.contains("新增 1 项"))
+    }
+
+    func testSharedAlbumSampleCanConfirmTheLibraryWithoutBlockingAnImport() async throws {
+        fake.add("plain.jpg", id: "sharedA")
+        fake.add("plain.jpg", id: "sharedB")
+        _ = await scan()
+        try await restart()
+        fake.items.removeAll()
+        fake.sharedAlbumCopies = ["sharedA", "sharedB"]
+        try disk.put("a/new.jpg")
+        let result = await scan()
+        XCTAssertEqual(result.phase, .complete)
+        XCTAssertEqual(fake.writes, [["new.jpg"]])
+        XCTAssertTrue(result.cleanup.isEmpty)
+    }
+
+    func testSharedCopyCannotExplainTheLossOfAPersonalLibrarySample() async throws {
+        fake.add("plain.jpg", id: "personal")
+        fake.add("plain.jpg", id: "shared")
+        _ = await scan()
+        fake.items.removeAll()
+        fake.sharedAlbumCopies = ["shared"]
+        try disk.put("a/new.jpg")
+        let result = await scan()
+        XCTAssertEqual(result.phase, .action)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
     func testLostReceiptRequiresMatchingPlaceholderKindAndLiveStatus() async throws {
         try disk.put("a/p.jpg", "paired.jpg")
         try disk.put("a/p.mov", "paired.mov")
@@ -22,8 +80,8 @@ final class RecoveryTests: SyncTestCase {
         fake.add("paired.jpg", id: id, paired: "paired.mov")
         let found = await scan()
         XCTAssertEqual(found.recovered, 2)
-        XCTAssertEqual(found.imported, 2)
-        XCTAssertEqual(found.targets, 1)
+        XCTAssertEqual(found.imported, 0)
+        XCTAssertEqual(found.targets, 0)
         let next = await scan()
         XCTAssertEqual(next.recovered, 0)
         XCTAssertEqual(next.sources.first?.previous, 2)
@@ -88,7 +146,7 @@ final class RecoveryTests: SyncTestCase {
         try await restart()
         let recovered = await scan()
         XCTAssertEqual(recovered.recovered, 1)
-        XCTAssertEqual(recovered.targets, 1)
+        XCTAssertEqual(recovered.targets, 0)
         XCTAssertEqual(fake.physicalWrites, 1)
     }
 

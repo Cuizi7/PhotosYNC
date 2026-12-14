@@ -24,6 +24,8 @@ final class FakeLibrary: PhotoLibrary {
     var denied = [String: Set<Part>]()
     var playback = true
     var sharedIDs: Set<String> = []
+    var sharedAlbumCopies: Set<String> = []
+    func areSharedAlbumCopies(_ ids: Set<String>) -> Bool { ids.isSubset(of: sharedAlbumCopies) }
     func canRetire(_ asset: Asset) async throws -> Bool { !sharedIDs.contains(asset.id) }
     var reportsSizes = true
     var catalogFailure: Error?

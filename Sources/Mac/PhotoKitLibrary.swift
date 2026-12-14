@@ -12,11 +12,12 @@ final class PhotoKitLibrary: PhotoLibrary {
         if let error = library.unavailabilityReason { throw LibraryUnavailable(errorDescription: error.localizedDescription) }
     }
 
-    private var fetchOptions: PHFetchOptions {
+    var fetchOptions: PHFetchOptions {
         let options = PHFetchOptions()
         options.includeHiddenAssets = true
         options.includeAllBurstAssets = true
-        options.includeAssetSourceTypes = [.typeUserLibrary, .typeCloudShared, .typeiTunesSynced]
+        // Shared Album copies must not stand in for originals in the user's library.
+        options.includeAssetSourceTypes = [.typeUserLibrary, .typeiTunesSynced]
         return options
     }
 
@@ -38,6 +39,17 @@ final class PhotoKitLibrary: PhotoLibrary {
         let asset = fetch(id).flatMap(describe)
         try checkAccess()
         return asset
+    }
+
+    // A catalog sample saved before Shared Albums were excluded can consist
+    // entirely of shared copies. Check only those IDs, never their resources.
+    func areSharedAlbumCopies(_ ids: Set<String>) throws -> Bool {
+        try checkAccess()
+        let options = fetchOptions
+        options.includeAssetSourceTypes = .typeCloudShared
+        let found = PHAsset.fetchAssets(withLocalIdentifiers: Array(ids), options: options)
+        guard found.count == ids.count else { return false }
+        return (0..<found.count).allSatisfy { found.object(at: $0).sourceType == .typeCloudShared }
     }
 
     private func fetch(_ id: String) -> PHAsset? {

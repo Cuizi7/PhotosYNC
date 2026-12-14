@@ -54,6 +54,8 @@ struct SourceProgress: Equatable {
     var discovered = 0
     var processed = 0
     var previous = 0
+    var imported = 0
+    var skipped = 0
     var reasons: [String: Int] = [:]
 
     // A timeout says nothing about whether the root has been unmounted.
@@ -86,12 +88,14 @@ struct ProgressSnapshot: Equatable {
     var total: Int?
     var checked = 0
     var retryCount = 0
-    var discovered = 0
-    var processed = 0
-    var imported = 0
+    var discovered: Int { sources.reduce(0) { $0 + $1.discovered } }
+    var processed: Int { sources.reduce(0) { $0 + $1.processed } }
+    var imported: Int { sources.reduce(0) { $0 + $1.imported } }
+    var previous: Int { sources.reduce(0) { $0 + $1.previous } }
+    var skipped: Int { sources.reduce(0) { $0 + $1.skipped } }
+    // Targets count new Photos assets. Recovered inputs belong to an earlier round.
     var targets = 0
     var recovered = 0
-    var skipped = 0
     var retired = 0
     var message: String?
     var issues: [Issue] = []
@@ -106,7 +110,7 @@ struct ProgressSnapshot: Equatable {
 
     var recoveryRoots: [String] {
         guard pending == nil else { return [] }
-        return sources.compactMap { $0.state == .offline ? $0.sourceID : nil }
+        return issues.compactMap { $0.stage == .root ? $0.path : nil }
     }
 
     mutating func finishScan(modelAvailable: Bool) {

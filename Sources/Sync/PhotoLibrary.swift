@@ -229,6 +229,7 @@ enum Outcome: Equatable {
 
 protocol PhotoLibrary: AnyObject {
     func catalog() async throws -> [Asset]
+    func areSharedAlbumCopies(_ ids: Set<String>) throws -> Bool
     func changeCheck(for ids: Set<String>) -> () throws -> Void
     func lookup(_ id: String) async throws -> Asset?
     func resource(_ asset: Asset, part: Part) async throws -> Resource

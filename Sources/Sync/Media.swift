@@ -67,7 +67,8 @@ struct OriginalImage {
 }
 
 enum Media {
-    static func inspect(_ url: URL, kind: MediaKind, native: Bool = false, progress: (() -> Void)? = nil) async throws -> MediaInfo {
+    static func inspect(_ url: URL, kind: MediaKind, native: Bool = false,
+                        onPreciseTiming: (() -> Void)? = nil, progress: (() -> Void)? = nil) async throws -> MediaInfo {
         try Task.checkCancellation()
         switch kind {
         case .photo:
@@ -88,6 +89,7 @@ enum Media {
                 guard status?.domain == NSOSStatusErrorDomain, status?.code == -12979 else { throw error }
                 // Some MPEG streams need a full timing scan. Retry only this failure, once.
                 try Task.checkCancellation()
+                onPreciseTiming?()
                 return try await readVideo(url, native: native, progress: progress, preciseTiming: true)
             }
         }

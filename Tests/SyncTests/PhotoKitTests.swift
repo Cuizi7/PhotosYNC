@@ -2,6 +2,15 @@ import Photos
 import XCTest
 
 final class PhotoKitTests: XCTestCase {
+    func testPhotosQueryOmitsOnlySharedAlbumCopies() {
+        let query = PhotoKitLibrary().fetchOptions
+        XCTAssertFalse(query.includeAssetSourceTypes.contains(.typeCloudShared))
+        XCTAssertTrue(query.includeAssetSourceTypes.contains(.typeUserLibrary))
+        XCTAssertTrue(query.includeAssetSourceTypes.contains(.typeiTunesSynced))
+        XCTAssertTrue(query.includeHiddenAssets)
+        XCTAssertTrue(query.includeAllBurstAssets)
+    }
+
     func testSpaceLimitDistinguishesAnotherDownloadFromOversize() throws {
         let space = TemporarySpace(limit: 8)
         let first = try Download(name: "first.jpg", space: space)

@@ -72,7 +72,8 @@ final class SyncRound {
             }
             let catalog = try await library.catalog()
             try check()
-            try store.checkContinuity(catalog)
+            try store.checkContinuity(catalog, areSharedAlbumCopies: library.areSharedAlbumCopies)
+            try check()
             guard try writer.reconcile(catalog) else { throw SyncInterrupted.uncertain }
             try await index.refresh(catalog) { snapshot in
                 self.progress = snapshot
@@ -115,9 +116,8 @@ final class SyncRound {
             progress.message = error.localizedDescription
             if let kind = try? store.pending()?.0.kind { progress.waitForWrite(kind, submitted: store.awaitingRemoval) }
         }
-        progress.imported = writer.imported
+        updateImports()
         progress.recovered = writer.recovered
-        progress.targets = writer.targets.count
         if progress.phase == .action || progress.phase == .paused { progress.blockedStage = progress.stage }
         progress.stage = .idle
         return progress
@@ -126,6 +126,13 @@ final class SyncRound {
     private func check() throws {
         try Task.checkCancellation()
         if !allowed() { throw CancellationError() }
+    }
+
+    private func updateImports() {
+        progress.targets = writer.targets.count
+        for (id, count) in writer.imports {
+            if let slot = sourceOrder[id] { progress.sources[slot].imported = count }
+        }
     }
 
     // A missing delete callback prevents writes, not a lightweight status check.
@@ -143,16 +150,16 @@ final class SyncRound {
 
     private func scan(_ roots: [SourceFolder], report: (ProgressSnapshot) -> Void) async throws {
         let scans = roots.map { SourceScan($0, round: self) }
-        var queue = Array(scans.indices)
+        var queue = scans.indices.map { (slot: $0, tracks: [SourceFile]()) }
         try await withThrowingTaskGroup(of: (Int, Result<FolderBatch?, Error>).self) { group in
             var running = 0
             while running > 0 || !queue.isEmpty {
                 try check()
                 while running < 4 && !queue.isEmpty {
-                    let slot = queue.removeFirst()
+                    let (slot, tracks) = queue.removeFirst()
                     running += 1
                     group.addTask {
-                        do { return (slot, .success(try await scans[slot].next())) }
+                        do { return (slot, .success(try await scans[slot].next(inspecting: tracks))) }
                         catch is CancellationError { throw CancellationError() }
                         catch let error as StorageError { throw error }
                         catch { return (slot, .failure(error)) }
@@ -170,12 +177,12 @@ final class SyncRound {
                     progress.issues.append(issue)
                 case .success(let batch?):
                     progress.sources[slot].state = .reading
-                    queue.append(slot)
                     record(batch, slot: slot)
+                    let tracks = try await checkVideos(in: batch, scan: scans[slot], slot: slot, report: report)
+                    queue.append((slot, tracks))
                     try await consume(batch.jobs, slot: slot, report: report)
                 }
-                progress.imported = writer.imported
-                progress.targets = writer.targets.count
+                updateImports()
                 report(progress)
             }
         }
@@ -185,9 +192,7 @@ final class SyncRound {
         progress.sources[slot].discovered += batch.discovered
         progress.sources[slot].processed += batch.processed
         progress.sources[slot].previous += batch.previous
-        progress.discovered += batch.discovered
-        progress.processed += batch.processed
-        progress.skipped += batch.skipped
+        progress.sources[slot].skipped += batch.skipped
         progress.addIssues(batch.issues)
         for issue in batch.issues { progress.sources[slot].reasons[issue.diagnosticKey, default: 0] += 1 }
     }
@@ -197,7 +202,6 @@ final class SyncRound {
         for group in jobs {
             try check()
             if group.contains(where: \.needsModel) { index.modelFailed() }
-            progress.processed += group.count
             progress.sources[slot].processed += group.count
             do {
                 switch try await live.resolve(group) {
@@ -221,6 +225,54 @@ final class SyncRound {
         try await importReady(ordinary, slot: slot, report: report)
     }
 
+    // Index changes are serialized here. Each video needs at most one track
+    // inspection, performed by its directory worker alongside other sources.
+    private func checkVideos(in batch: FolderBatch, scan: SourceScan, slot: Int,
+                             report: (ProgressSnapshot) -> Void) async throws -> [SourceFile] {
+        func fail(_ file: SourceFile, _ issue: Issue) throws {
+            try scan.noteFailure(file, issue: issue)
+            progress.sources[slot].processed += 1
+            recordReadIssue(issue, slot: slot)
+        }
+        func unresolved(_ file: SourceFile, _ mode: LibraryIndex.MovieCheck) async throws -> Bool {
+            do {
+                guard let id = try await compareMovie(file, check: mode, report: report),
+                      index.isOrdinaryVideo(id) else { return true }
+                try await reads.validate(file)
+                try check()
+                try skip(file, reason: "原件内容相同")
+                progress.sources[slot].processed += 1
+            } catch {
+                try requireFileError(error)
+                try fail(file, Issue(stage: .read, path: file.fileKey, error: error))
+            }
+            return false
+        }
+
+        var tracks = [SourceFile]()
+        for file in batch.videos {
+            if try await unresolved(file, file.isMOV ? .possiblePair : .original) { tracks.append(file) }
+        }
+        for (file, issue) in batch.unreadableMovies {
+            // A failed parser leaves only the previously deferred originals to check.
+            if try await unresolved(file, .original) { try fail(file, issue) }
+        }
+        return tracks
+    }
+
+    private func compareMovie(_ file: SourceFile, check mode: LibraryIndex.MovieCheck,
+                              report: (ProgressSnapshot) -> Void) async throws -> ContentID? {
+        try check()
+        let (content, issues) = try await index.prepareMovie(file, check: mode, analyzer: analyzer) { current, total in
+            var state = progress
+            state.message = "正在核对视频原件 · \(current) / \(total)"
+            report(state)
+        }
+        try check()
+        progress.addIssues(issues)
+        return content
+    }
+
     private func importReady(_ inputs: [Candidate], slot: Int, report: (ProgressSnapshot) -> Void) async throws {
         let ordinary = BatchMatcher.prioritized(inputs)
         var batch = BatchMatcher()
@@ -230,12 +282,9 @@ final class SyncRound {
             let file = input.file
             if file.kind == .video {
                 do {
-                    let issues = try await index.prepareMovie(&input, analyzer: analyzer) { current, total in
-                        var state = progress
-                        state.message = "正在核对视频原件 · \(current) / \(total)"
-                        report(state)
+                    if let id = try await compareMovie(file, check: .unpaired, report: report) {
+                        input.analysis.content = id
                     }
-                    progress.addIssues(issues)
                 } catch { try readFailure(error, file: file, slot: slot); continue }
             }
             try check()
@@ -280,9 +329,16 @@ final class SyncRound {
         }
     }
 
+    private func requireFileError(_ error: Error) throws {
+        if error is SyncInterrupted || error is StorageError || error is CancellationError || error is LibraryUnavailable { throw error }
+    }
+
     private func readFailure(_ error: Error, file: SourceFile, slot: Int) throws {
-        if error is StorageError || error is CancellationError || error is LibraryUnavailable { throw error }
-        let issue = Issue(stage: .read, path: file.fileKey, error: error)
+        try requireFileError(error)
+        recordReadIssue(Issue(stage: .read, path: file.fileKey, error: error), slot: slot)
+    }
+
+    private func recordReadIssue(_ issue: Issue, slot: Int) {
         progress.addIssues([issue])
         progress.sources[slot].reasons[issue.diagnosticKey, default: 0] += 1
     }
@@ -297,8 +353,12 @@ final class SyncRound {
     }
 
     private func skip(_ group: [Candidate], reason: String) throws {
-        for item in group { try store.record(item.file, skipped: reason) }
-        progress.skipped += group.count
-        progress.decisions[reason, default: 0] += group.count
+        for item in group { try skip(item.file, reason: reason) }
+    }
+
+    private func skip(_ file: SourceFile, reason: String) throws {
+        try store.record(file, skipped: reason)
+        if let slot = sourceOrder[file.sourceID] { progress.sources[slot].skipped += 1 }
+        progress.decisions[reason, default: 0] += 1
     }
 }

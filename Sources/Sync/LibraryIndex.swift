@@ -15,6 +15,55 @@ struct Candidate {
     var info: MediaInfo { analysis.info }
 }
 
+// A hash proves byte equality. Only an ordinary original can rule out
+// participation in a Live Photo before the source tracks have been read.
+private struct VideoOriginals {
+    enum Evidence { case identical, ordinary, paired }
+
+    private var byLength = [Int: [Data: Evidence]]()
+    private var metadata = [String: MediaInfo]()
+    private var unverifiedPairs = [String: Int]()
+    private var pending = [Part: [Int?: [Asset]]]()
+
+    mutating func identify(_ asset: Asset, info: MediaInfo, content: ContentID?) {
+        metadata[asset.id] = info
+        if info.liveID != nil && content == nil { unverifiedPairs[asset.id] = asset.resourceSizes[.original] }
+        if let content { record(content, original: asset) }
+    }
+
+    mutating func record(_ content: ContentID, original: Asset? = nil, history: MediaInfo? = nil) {
+        // Original pairing data overrides a duration estimate, in either load order.
+        if let original { unverifiedPairs[original.id] = nil }
+        let info = original.flatMap { metadata[$0.id] } ?? history
+        let long = original.map { !$0.edited && $0.duration > 10 } ?? false
+        let prior = evidence(for: content)
+        let evidence: Evidence
+        if prior == .paired || info?.liveID != nil {
+            evidence = .paired
+        } else if prior == .ordinary || (original?.live != true && (info != nil || long)) {
+            evidence = .ordinary
+        } else {
+            evidence = .identical
+        }
+        byLength[content.byteCount, default: [:]][content.digest] = evidence
+    }
+
+    func evidence(for content: ContentID) -> Evidence? { byLength[content.byteCount]?[content.digest] }
+
+    func canSkipTracks(_ content: ContentID) -> Bool {
+        // Dequeuing a paired asset is not proof: a failed read leaves its identity unresolved.
+        evidence(for: content) == .ordinary && !unverifiedPairs.values.contains(content.byteCount)
+    }
+
+    mutating func queue(_ asset: Asset, _ part: Part, size: Int? = nil) {
+        pending[part, default: [:]][size ?? asset.resourceSizes[part], default: []].append(asset)
+    }
+
+    func hasLength(_ length: Int) -> Bool { byLength[length] != nil }
+    func count(_ part: Part, _ length: Int?) -> Int { pending[part]?[length]?.count ?? 0 }
+    mutating func take(_ part: Part, _ length: Int?) -> Asset? { pending[part]?[length]?.popLast() }
+}
+
 final class LibraryIndex {
     let store: Store
     let library: PhotoLibrary
@@ -45,9 +94,7 @@ final class LibraryIndex {
     // Normal image analysis already obtains the original. Long movies and paired
     // motion are expensive, so only stream them for compatible source lengths.
     let exactPhotos = PhotoContentIndex()
-    private var videoIDs = Set<ContentID>()
-    private var videoLengths = Set<Int>()
-    private var unindexedVideos = [Int?: [(Asset, Part)]]()
+    private var movies = VideoOriginals()
     private var signatures = [String: [Part: ContentID]]()
     private var unavailable = [MediaKind: Set<Int?>]()
 
@@ -56,17 +103,11 @@ final class LibraryIndex {
         if kind == .photo {
             exactPhotos.insert(id, asset: asset, part: part)
         } else {
-            videoIDs.insert(id)
-            videoLengths.insert(id.byteCount)
+            movies.record(id, original: part == .original ? asset : nil)
         }
     }
 
     func signature(_ asset: Asset, _ part: Part) -> ContentID? { signatures[asset.id]?[part] }
-
-    private func queueVideo(_ asset: Asset, _ part: Part, size: Int? = nil) {
-        let length = size ?? asset.resourceSizes[part]
-        unindexedVideos[length, default: []].append((asset, part))
-    }
 
     func loadContent(_ asset: Asset, _ part: Part) async throws {
         try check()
@@ -83,7 +124,7 @@ final class LibraryIndex {
 
     func contains(_ item: Candidate) -> Bool {
         guard let id = item.analysis.content else { return false }
-        return item.file.kind == .photo ? exactPhotos.contains(id) : videoIDs.contains(id)
+        return item.file.kind == .photo ? exactPhotos.contains(id) : movies.evidence(for: id) != nil
     }
 
     func originalMatch(_ input: Candidate) -> OriginalMatch {
@@ -94,20 +135,33 @@ final class LibraryIndex {
         return .noMatch
     }
 
-    func prepareMovie(_ input: inout Candidate, analyzer: SourceAnalyzer,
-                      report: (Int, Int) -> Void) async throws -> [Issue] {
-        let length = input.file.byteCount
-        guard videoLengths.contains(length) || unindexedVideos[length] != nil || unindexedVideos[nil] != nil else {
-            return []
+    func isOrdinaryVideo(_ id: ContentID) -> Bool { movies.canSkipTracks(id) }
+
+    enum MovieCheck { case original, possiblePair, unpaired }
+
+    func prepareMovie(_ file: SourceFile, check: MovieCheck, analyzer: SourceAnalyzer,
+                      report: (Int, Int) -> Void) async throws -> (ContentID?, [Issue]) {
+        let length = file.byteCount
+        let searches: [(Part, Int?)]
+        switch check {
+        case .original: searches = [(.original, length), (.original, nil)]
+        // Before Photos reports resource sizes, fetching every unknown movie
+        // can download the entire video library just to assemble one Live Photo.
+        case .possiblePair: searches = [(.original, length)]
+        case .unpaired: searches = [(.original, nil), (.motion, length), (.motion, nil)]
         }
-        if input.analysis.content == nil {
-            input.analysis.content = try await analyzer.content(of: input.file, input: Resource(input.file.url))
+        let total = searches.reduce(0) { $0 + movies.count($1.0, $1.1) }
+        let deferred = check == .possiblePair && movies.count(.original, nil) > 0
+        guard total > 0 || deferred || movies.hasLength(length) else { return (nil, []) }
+        let id = try await analyzer.content(of: file, input: Resource(file.url))
+        func matched() -> Bool {
+            guard let evidence = movies.evidence(for: id) else { return false }
+            return check == .unpaired || evidence == .paired || movies.canSkipTracks(id)
         }
-        let total = (unindexedVideos[length]?.count ?? 0) + (unindexedVideos[nil]?.count ?? 0)
         var current = 0
         var issues = [Issue]()
-        for key in [length, nil] {
-            while !contains(input), let (asset, part) = unindexedVideos[key]?.popLast() {
+        for (part, key) in searches {
+            while !matched(), let asset = movies.take(part, key) {
                 current += 1
                 if signature(asset, part) != nil { continue }
                 report(current, total)
@@ -118,9 +172,8 @@ final class LibraryIndex {
                     issues.append(Issue(stage: .library, path: asset.name, error: error))
                 }
             }
-            if unindexedVideos[key]?.isEmpty == true { unindexedVideos[key] = nil }
         }
-        return issues
+        return (id, issues)
     }
 
     func refresh(_ catalog: [Asset], report: (ProgressSnapshot) -> Void) async throws {
@@ -135,7 +188,7 @@ final class LibraryIndex {
                 let part = Part.motion
                 let saved = try store.cached(asset.key, part: part, version: asset.revision)
                 if let id = saved.content { remember(id, kind: .video, asset: asset, part: part) }
-                else { queueVideo(asset, part) }
+                else { movies.queue(asset, part) }
             }
             for part in asset.edited && asset.parts.contains(.edit) && asset.kind == .photo ? [Part.original, .edit] : [.original] {
                 let cache = try store.cached(asset.key, part: part, version: asset.revision)
@@ -148,12 +201,12 @@ final class LibraryIndex {
                     if part == .original { rememberIdentity(asset, info) }
                     if asset.kind == .video {
                         videos[asset.name, default: []].append(info)
-                        if cache.content == nil { queueVideo(asset, part) }
+                        if cache.content == nil { movies.queue(asset, part) }
                         continue
                     }
                     if cache.visualReady && (part == .edit || cache.content != nil) { continue }
                 } else if asset.kind == .video && asset.duration > 10 && !asset.live {
-                    if cache.content == nil { queueVideo(asset, part) }
+                    if cache.content == nil { movies.queue(asset, part) }
                     longVideos[asset.name, default: []].append(asset)
                     continue
                 }
@@ -208,7 +261,7 @@ final class LibraryIndex {
                     guard signature(target, part) == content else { return }
                     try store.confirmContent(path, version: version)
                 }
-                remember(content, kind: kind)
+                if kind == .photo { remember(content, kind: kind) }
             }
             restoreHistory(path: path, version: version, id: id, cached: cached)
         }
@@ -230,6 +283,9 @@ final class LibraryIndex {
     }
 
     private func restoreHistory(path: String, version: String, id: String, cached: CachedAnalysis) {
+        if let info = cached.info, info.kind == .video, let content = cached.content {
+            movies.record(content, history: info)
+        }
         let name = (path as NSString).lastPathComponent
         if let target = assets[id], !missing.contains(id) {
             guard target.kind == .video, target.name != name else { return }
@@ -339,6 +395,7 @@ final class LibraryIndex {
     }
 
     private func rememberIdentity(_ asset: Asset, _ info: MediaInfo) {
+        if asset.kind == .video { movies.identify(asset, info: info, content: signature(asset, .original)) }
         if let identity = info.liveID {
             identified.insert(asset.id)
             groups[identity, default: []].append(asset)
@@ -388,13 +445,13 @@ final class LibraryIndex {
             remember(content, kind: asset.kind, asset: asset)
             try store.saveContent(content, key: asset.key, part: .original, version: asset.revision)
         } else if asset.kind == .video {
-            queueVideo(asset, .original, size: sourceSize)
+            movies.queue(asset, .original, size: sourceSize)
         }
         if let motion {
             remember(motion, kind: .video, asset: asset, part: .motion)
             try store.saveContent(motion, key: asset.key, part: .motion, version: asset.revision)
         } else if asset.live {
-            queueVideo(asset, .motion, size: motionSize)
+            movies.queue(asset, .motion, size: motionSize)
         }
         try store.saveInfo(analysis.info, key: asset.key, part: .original, version: asset.revision)
         if analysis.print != nil || analysis.visualChecked {

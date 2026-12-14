@@ -121,6 +121,145 @@ final class ControllerTests: SyncTestCase {
         XCTAssertEqual(confirmations, [true])
     }
 
+    func testAddingASourceScansOnlyItAndKeepsTheScheduledFullScan() async throws {
+        var date = Date(timeIntervalSince1970: 1)
+        var scans = [[String]]()
+        let sync = try SyncController(store: store, now: { date }, automatic: false) { folders, _, _, _ in
+            scans.append(folders.map(\.id))
+            return ProgressSnapshot(phase: .complete, stage: .idle, checked: scans.count)
+        }
+        sync.request(.start)
+        await waitFor(sync) { $0.checked == 1 }
+        date.addTimeInterval(1700)
+        let new = SourceFolder(try disk.directory("new"))
+        try sync.setSources(sync.sources + [new])
+        await waitFor(sync) { $0.checked == 2 }
+        XCTAssertEqual(scans[1], [new.id])
+        date.addTimeInterval(100)
+        sync.request(.timer)
+        await waitFor(sync) { $0.checked == 3 }
+        XCTAssertEqual(scans.last, [source.id, other.id, new.id])
+    }
+
+    func testAddingFoldersKeepsOfflineNoticeAndManualScanStillChecksEverything() async throws {
+        let missing = SourceFolder(disk.root.appendingPathComponent("offline"))
+        try store.setSources([missing])
+        let sync = try controller(store)
+        sync.request(.start)
+        await waitFor(sync) { $0.recoveryRoots == [missing.id] && $0.stage == .idle }
+        try disk.put("a/new.jpg")
+        try sync.setSources([missing, source])
+        await waitFor(sync) { $0.stage == .idle && $0.imported == 1 }
+        XCTAssertEqual(sync.snapshot.sources.map(\.sourceID), [source.id])
+        XCTAssertEqual(sync.snapshot.sources.first?.imported, 1)
+        XCTAssertEqual(sync.snapshot.sources.first?.skipped, 0)
+        XCTAssertNotNil(sync.snapshot.sourceStatus(missing.id))
+        XCTAssertEqual(sync.snapshot.recoveryRoots, [missing.id])
+        _ = try disk.directory("offline")
+        sync.request(.manual)
+        await waitFor(sync) { $0.phase == .complete }
+        XCTAssertEqual(sync.snapshot.sources.map(\.sourceID), [missing.id, source.id])
+        XCTAssertEqual(sync.snapshot.sources.last?.previous, 1)
+        XCTAssertNil(sync.snapshot.sourceStatus(missing.id))
+    }
+
+    func testSequentialAdditionsDoNotDropOrRescanSources() async throws {
+        let first = SourceFolder(try disk.directory("new"))
+        let second = SourceFolder(try disk.directory("another"))
+        let third = SourceFolder(try disk.directory("third"))
+        var scans = [[String]]()
+        let gate = AsyncStream<Void>.makeStream()
+        let sync = try SyncController(store: store, automatic: false) { folders, _, _, _ in
+            scans.append(folders.map(\.id))
+            if scans.count == 1 { for await _ in gate.stream {} }
+            return ProgressSnapshot(phase: .complete, stage: .idle, checked: scans.count)
+        }
+        try sync.setSources(sync.sources + [first])
+        try sync.setSources(sync.sources + [second])
+        try sync.setSources(sync.sources + [third])
+        gate.continuation.finish()
+        await waitFor(sync) { $0.checked == 2 }
+        XCTAssertEqual(scans, [[first.id], [second.id, third.id]])
+    }
+
+    func testAddingDuringALongFullScanDoesNotRepeatThatFullScan() async throws {
+        var date = Date(timeIntervalSince1970: 1)
+        let gate = AsyncStream<Void>.makeStream()
+        var scans = [[String]]()
+        let sync = try SyncController(store: store, now: { date }) { folders, _, _, _ in
+            scans.append(folders.map(\.id))
+            if scans.count == 1 { for await _ in gate.stream {} }
+            return ProgressSnapshot(phase: .complete, stage: .idle, checked: scans.count)
+        }
+        sync.request(.start)
+        let added = SourceFolder(try disk.directory("new"))
+        try sync.setSources(sync.sources + [added])
+        date.addTimeInterval(1920)
+        gate.continuation.finish()
+        await waitFor(sync) { $0.checked >= 2 }
+        while let task = sync.active { await task.value }
+        XCTAssertEqual(scans, [[source.id, other.id], [added.id]])
+    }
+
+    func testDueFullScanTakesPriorityOverPendingAdditions() async throws {
+        var date = Date(timeIntervalSince1970: 1)
+        let gate = AsyncStream<Void>.makeStream()
+        let first = SourceFolder(try disk.directory("new"))
+        let second = SourceFolder(try disk.directory("another"))
+        var scans = [[String]]()
+        let sync = try SyncController(store: store, now: { date }) { folders, _, _, _ in
+            scans.append(folders.map(\.id))
+            if scans.count == 2 { for await _ in gate.stream {} }
+            return ProgressSnapshot(phase: .complete, stage: .idle, checked: scans.count)
+        }
+        sync.request(.start)
+        await waitFor(sync) { $0.checked == 1 }
+        date.addTimeInterval(1799)
+        try sync.setSources(sync.sources + [first])
+        try sync.setSources(sync.sources + [second])
+        date.addTimeInterval(1)
+        gate.continuation.finish()
+
+        await waitFor(sync) { $0.checked >= 3 }
+        while let task = sync.active { await task.value }
+        XCTAssertEqual(scans, [[source.id, other.id], [first.id], [source.id, other.id, first.id, second.id]])
+    }
+
+    func testFocusedScanDoesNotClearAnUnrelatedReadFailure() async throws {
+        let damaged = try disk.put("a/broken.heic", "corrupt.heic")
+        let sync = try controller(store)
+        sync.request(.start)
+        await waitFor(sync) { $0.phase == .waiting }
+        let previous = sync.snapshot.issues
+        XCTAssertEqual(previous.first?.code, .invalidMedia)
+        let added = SourceFolder(try disk.directory("new"))
+        try disk.put("new/photo.jpg")
+        try sync.setSources(sync.sources + [added])
+        await waitFor(sync) { $0.stage == .idle && $0.imported == 1 }
+        XCTAssertEqual(sync.snapshot.processed, 1)
+        XCTAssertEqual(sync.snapshot.issues, previous)
+        XCTAssertEqual(sync.snapshot.phase, .waiting)
+        try FileManager.default.removeItem(at: damaged)
+        sync.request(.manual)
+        await waitFor(sync) { $0.phase == .complete }
+        XCTAssertTrue(sync.snapshot.issues.isEmpty)
+    }
+
+    func testAddingASourcePreservesConflictsInExistingSources() async throws {
+        try disk.put("a/still.jpg", "paired.jpg")
+        try disk.put("a/first.mov", "paired.mov")
+        try disk.put("a/second.mov", "paired.mov")
+        let sync = try controller(store)
+        sync.request(.start)
+        await waitFor(sync) { $0.phase == .partial && $0.conflicts == 1 }
+        let added = SourceFolder(try disk.directory("new"))
+        try sync.setSources(sync.sources + [added])
+        await waitFor(sync) { $0.stage == .idle && $0.sources.first?.sourceID == added.id }
+        XCTAssertEqual(sync.snapshot.conflicts, 1)
+        XCTAssertEqual(sync.snapshot.phase, .partial)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
     func testScheduleAndWakeCoalesceOverlappingRequests() async throws {
         var date = Date(timeIntervalSince1970: 1)
         var started = 0

@@ -11,7 +11,8 @@ struct LibraryCleanup {
         guard try index.store.pending() == nil else { throw SyncInterrupted.uncertain }
         let catalog = try await index.library.catalog()
         try index.check()
-        try index.store.checkContinuity(catalog)
+        try index.store.checkContinuity(catalog, areSharedAlbumCopies: index.library.areSharedAlbumCopies)
+        try index.check()
 
         let current = Dictionary(uniqueKeysWithValues: catalog.map { ($0.id, $0) })
         let natives = requested.contains(where: { $0.target.live }) ? catalog.filter(\.live) : []

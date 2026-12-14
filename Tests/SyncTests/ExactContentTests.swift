@@ -2,6 +2,199 @@ import ImageIO
 import XCTest
 
 final class ExactContentTests: SyncTestCase {
+    func testOrdinaryMovieWithOnlyLegacyMetadataSkipsOnFirstHashBackfill() async throws {
+        // The old index recognized the clip, but this system cannot parse it.
+        let movie = fake.add("corrupt.mov", id: "old")
+        try store.saveInfo(MediaInfo(kind: .video), key: movie.key, part: .original, version: movie.revision)
+        try disk.put("a/renamed.mov", "corrupt.mov")
+        try await restart()
+        for _ in 0..<2 {
+            let result = await scan()
+            XCTAssertEqual(result.phase, .complete)
+            XCTAssertEqual(result.decisions["原件内容相同"], 1)
+            XCTAssertTrue(result.issues.isEmpty)
+            XCTAssertTrue(fake.writes.isEmpty)
+        }
+    }
+
+    func testPairIdentityInLegacyMetadataSurvivesFirstHashBackfill() async throws {
+        let movie = fake.add("paired.mov", id: "movie")
+        let info = try await Media.inspect(Fixtures.original("paired.mov"), kind: .video)
+        try store.saveInfo(info, key: movie.key, part: .original, version: movie.revision)
+        try disk.put("a/clip.mov", "paired.mov")
+        try disk.put("a/still.jpg", "paired.jpg")
+        let result = await scan()
+        XCTAssertEqual(result.targets, 1)
+        XCTAssertEqual(result.imported, 2)
+        XCTAssertTrue(fake.items.values.contains { $0.asset.live })
+        XCTAssertTrue(result.issues.isEmpty)
+    }
+
+    func testSavedPairIdentityOutweighsReportedDurationAfterRestart() async throws {
+        let movie = fake.add("paired.mov", id: "movie")
+        fake.items["movie"]?.asset.duration = 11
+        let url = Fixtures.original("paired.mov")
+        let info = try await Media.inspect(url, kind: .video)
+        try store.saveInfo(info, key: movie.key, part: .original, version: movie.revision)
+        try store.saveContent(Resource(url).contentID(), key: movie.key, part: .original, version: movie.revision)
+        try await restart()
+        try disk.put("a/clip.mov", "paired.mov")
+        try disk.put("a/still.jpg", "paired.jpg")
+        let result = await scan()
+        XCTAssertEqual(result.imported, 2)
+        XCTAssertEqual(result.skipped, 0)
+        XCTAssertEqual(fake.writes, [["still.jpg", "clip.mov"]])
+    }
+
+    func testDurationOnlyCopyDoesNotHideAnUnhashedPairWithTheSameBytes() async throws {
+        try await checkSameLengthPair()
+    }
+
+    func testUnreadablePairedOriginalStillRequiresSourceTrackInspection() async throws {
+        fake.digestOnly = { asset, _ in
+            if asset.id == "paired" { throw MediaError.unavailable }
+            return try Resource(Fixtures.original("paired.mov")).contentID()
+        }
+        try await checkSameLengthPair()
+    }
+
+    private func checkSameLengthPair() async throws {
+        let movie = fake.add("paired.mov", id: "paired")
+        let info = try await Media.inspect(Fixtures.original("paired.mov"), kind: .video)
+        try store.saveInfo(info, key: movie.key, part: .original, version: movie.revision)
+        fake.add("paired.mov", id: "second")
+        fake.items["second"]?.asset.duration = 11
+        try disk.put("a/clip.mov", "paired.mov")
+        try disk.put("a/still.jpg", "paired.jpg")
+        let result = await scan()
+        XCTAssertEqual(result.imported, 2)
+        XCTAssertEqual(result.skipped, 0)
+        XCTAssertEqual(fake.writes, [["still.jpg", "clip.mov"]])
+    }
+
+    func testInterruptedVideoCheckPreservesFinishedWorkInProgressAndLog() async throws {
+        for (id, name) in [("first", "above.mov"), ("second", "corrupt.mov")] {
+            fake.add(name, id: id)
+            fake.items[id]?.asset.duration = 45
+            try disk.put("a/" + id + ".mov", name)
+        }
+        fake.digestOnly = { asset, _ in
+            guard asset.id == "first" else { throw LibraryUnavailable(errorDescription: "unavailable") }
+            return try Resource(Fixtures.original("above.mov")).contentID()
+        }
+        let result = await SyncRound(store: store, library: fake, encoder: encoder, listing: { folder, url in
+            var page = try await folder.list(url)
+            page.files.sort { $0.name < $1.name }
+            return page
+        }).run(sources: [source])
+        XCTAssertEqual(result.phase, .action)
+        XCTAssertEqual(result.skipped, 1)
+        XCTAssertEqual(result.processed, 1)
+        XCTAssertGreaterThanOrEqual(result.discovered, result.processed)
+        XCTAssertTrue(fake.writes.isEmpty)
+        try SyncLog(folder: disk.root).append(result, round: "partial", elapsed: 1)
+        let data = try Data(contentsOf: disk.root.appendingPathComponent("sync.jsonl"))
+        let log = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(log["processed"] as? Int, 1)
+        XCTAssertEqual(log["skipped"] as? Int, 1)
+    }
+
+    func testExactOrdinaryVideosSkipEvenIfTheSystemCannotReadTheirTracks() async throws {
+        fake.add("corrupt.mov", id: "unsupported")
+        fake.items["unsupported"]?.asset.duration = 45
+        try disk.put("a/renamed.mpg", "corrupt.mov")
+        try disk.put("a/another.mov", "corrupt.mov")
+        for _ in 0..<2 {
+            let result = await scan()
+            XCTAssertEqual(result.decisions["原件内容相同"], 2)
+            XCTAssertEqual(result.processed, 2)
+            XCTAssertEqual(result.sources.first?.skipped, 2)
+            XCTAssertTrue(result.issues.isEmpty)
+            XCTAssertTrue(fake.writes.isEmpty)
+        }
+    }
+
+    func testExactStandaloneMovieCanStillCompleteALivePhoto() async throws {
+        fake.add("paired.mov", id: "movie")
+        try disk.put("a/p.jpg", "paired.jpg")
+        try disk.put("a/p.mov", "paired.mov")
+        let result = await scan()
+        XCTAssertEqual(result.processed, 2)
+        XCTAssertEqual(result.targets, 1)
+        XCTAssertEqual(fake.items.values.filter { $0.asset.live }.count, 1)
+        XCTAssertTrue(result.issues.isEmpty)
+        XCTAssertTrue(fake.deletedIDs.isEmpty)
+    }
+
+    func testEditedDurationCannotRuleOutPairingOfTheOriginalMovie() async throws {
+        fake.add("paired.mov", id: "edited")
+        fake.items["edited"]?.asset.edited = true
+        fake.items["edited"]?.asset.duration = 45
+        try disk.put("a/live.jpg", "paired.jpg")
+        try disk.put("a/live.mov", "paired.mov")
+        let result = await scan()
+        XCTAssertEqual(result.targets, 1)
+        XCTAssertEqual(fake.items.values.filter { $0.asset.live }.count, 1)
+        XCTAssertTrue(fake.deletedIDs.isEmpty)
+    }
+
+    func testLivePairDoesNotDownloadUnrelatedMoviesWithUnknownSizes() async throws {
+        fake.reportsSizes = false
+        for key in ["one", "two"] {
+            fake.add("above.mov", id: key)
+            fake.items[key]?.asset.duration = 45
+        }
+        try disk.put("a/live.jpg", "paired.jpg")
+        try disk.put("a/live.mov", "paired.mov")
+        let result = await scan()
+        XCTAssertEqual(result.targets, 1)
+        XCTAssertTrue(fake.items.values.contains { $0.asset.live })
+        XCTAssertFalse(fake.reads.contains { $0.id == "one" || $0.id == "two" })
+    }
+
+    func testOrdinaryMovieBesideAPhotoStillChecksUnknownLengthCandidates() async throws {
+        fake.reportsSizes = false
+        fake.add("above.mov", id: "same")
+        fake.items["same"]?.asset.duration = 45
+        try disk.put("a/still.jpg", "paired.jpg")
+        try disk.put("a/renamed.mov", "above.mov")
+        let result = await scan()
+        XCTAssertEqual(result.decisions["原件内容相同"], 1)
+        XCTAssertEqual(fake.writes, [["still.jpg"]])
+    }
+
+    func testUnknownLengthDuplicateSurvivesTrackFailureBesideAnUnrelatedPhoto() async throws {
+        fake.reportsSizes = false
+        for id in ["ordinary", "updated"] {
+            fake.add("corrupt.mov", id: id)
+            fake.items[id]?.asset.duration = 45
+        }
+        // A matching edited version alone cannot prove the original was a long movie.
+        fake.items["updated"]?.asset.edited = true
+        try disk.put("a/same.mov", "corrupt.mov")
+        try disk.put("a/other.jpg")
+        let reads = SourceReads()
+        for _ in 0..<2 {
+            let result = await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
+            XCTAssertTrue(result.issues.isEmpty)
+            XCTAssertEqual(result.decisions["原件内容相同"], 1)
+            XCTAssertEqual(result.processed, 2)
+            XCTAssertEqual(fake.writes, [["other.jpg"]])
+        }
+    }
+
+    func testMatchingLibraryStillAvoidsDownloadingUnrelatedMovies() async throws {
+        fake.reportsSizes = false
+        fake.add("paired.jpg", id: "still")
+        fake.add("above.mov", id: "unrelated")
+        fake.items["unrelated"]?.asset.duration = 45
+        try disk.put("a/live.mov", "paired.mov")
+        let result = await scan()
+        XCTAssertEqual(result.targets, 1)
+        XCTAssertTrue(fake.items.values.contains { $0.asset.live })
+        XCTAssertFalse(fake.reads.contains { $0.id == "unrelated" })
+    }
+
     // 1x1 two-frame GIF. The second pixel can change without changing the first frame or the byte count.
     @discardableResult
     private func gif(_ path: String, second: UInt8 = 1) throws -> URL {

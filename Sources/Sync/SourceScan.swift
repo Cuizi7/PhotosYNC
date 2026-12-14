@@ -6,6 +6,8 @@ struct FolderBatch {
     var skipped = 0
     var previous = 0
     var issues = [Issue]()
+    var videos = [SourceFile]()
+    var unreadableMovies = [(file: SourceFile, issue: Issue)]()
     var jobs = [[Candidate]]()
 }
 
@@ -20,6 +22,7 @@ final class SourceScan {
     private var folders: [URL]
     private var rootEntries: [URL]?
     private var files = ArraySlice<SourceFile>()
+    private var needsRootCheck = false
     private var pairs = [String: [Candidate]]()
     private var held = Set<String>()
     private var ready = [[Candidate]]()
@@ -35,12 +38,19 @@ final class SourceScan {
         readEntries = round.readEntries
     }
 
-    func next() async throws -> FolderBatch? {
+    func next(inspecting videos: [SourceFile]) async throws -> FolderBatch? {
         try check()
-        guard !folders.isEmpty || !files.isEmpty || !ready.isEmpty else { return nil }
+        if needsRootCheck {
+            try await reads.perform(folder.id) { [folder] in try folder.checkReadable() }
+            needsRootCheck = false
+        }
+        let directoryDone = files.isEmpty && videos.isEmpty && pairs.isEmpty && held.isEmpty
+        guard !folders.isEmpty || !directoryDone || !ready.isEmpty else { return nil }
         var batch = FolderBatch()
-        if ready.isEmpty {
-            if files.isEmpty, let url = folders.last {
+        if !videos.isEmpty {
+            for file in videos { try await analyze(file, into: &batch) }
+        } else if ready.isEmpty {
+            if directoryDone, let url = folders.last {
                 if url == folder.root, listing == nil, rootEntries == nil {
                     // Publish the readable root before any entry attributes are read.
                     rootEntries = try await folder.entryURLs(in: url, reads: reads)
@@ -53,6 +63,15 @@ final class SourceScan {
                 if url == folder.root && !files.isEmpty { return batch }
             }
             try await prepare(into: &batch)
+        }
+        // Publish pairs only after every video in this directory is accounted for.
+        if files.isEmpty && batch.videos.isEmpty && batch.unreadableMovies.isEmpty {
+            for (id, group) in pairs {
+                if held.contains(id) { batch.processed += group.count }
+                else { ready.append(group) }
+            }
+            pairs.removeAll()
+            held.removeAll()
         }
         while batch.jobs.count < 8, var group = ready.popLast() {
             try check()
@@ -98,15 +117,21 @@ final class SourceScan {
         files = page.files[...]
         batch.issues = page.errors
         for issue in page.errors {
+            if issue.code == .other { needsRootCheck = true }
             if let id = try store.previousPairIdentity(at: issue.path) { held.insert(id) }
         }
     }
 
+    func noteFailure(_ file: SourceFile, issue: Issue) throws {
+        if let id = try store.previousPairIdentity(at: file.fileKey) { held.insert(id) }
+        if issue.code == .other || issue.code == .videoRead { needsRootCheck = true }
+    }
+
     private func prepare(into batch: inout FolderBatch) async throws {
         for _ in 0..<8 {
+            try check()
             guard let file = files.popFirst() else { break }
             batch.discovered += 1
-            try check()
             if let success = try store.receipt(file) {
                 batch.processed += 1
                 batch.previous += 1
@@ -115,38 +140,36 @@ final class SourceScan {
                     batch.issues.append(Issue(stage: .read, path: file.fileKey,
                                               reason: "已导入文件的属性发生变化，保留现有版本", code: .importedFileChanged))
                 }
-                continue
+            } else if file.kind == .video {
+                batch.videos.append(file)
+            } else {
+                try await analyze(file, into: &batch)
             }
-            do {
-                let item = try await analyzer.analyze(file)
-                if item.info.excludedFromSources {
-                    batch.discovered -= 1
-                } else if let id = item.info.liveID {
-                    pairs[id, default: []].append(item)
-                } else {
-                    ready.append([item])
-                }
-            } catch let e as StorageError { throw e }
-            catch is CancellationError { throw CancellationError() }
-            catch {
-                if let id = try store.previousPairIdentity(at: file.fileKey) {
-                    held.insert(id)
-                }
+        }
+    }
+
+    private func analyze(_ file: SourceFile, into batch: inout FolderBatch) async throws {
+        try check()
+        do {
+            let item = try await analyzer.analyze(file)
+            if item.info.excludedFromSources {
+                batch.discovered -= 1
+            } else if let id = item.info.liveID {
+                pairs[id, default: []].append(item)
+            } else {
+                ready.append([item])
+            }
+        } catch let error as StorageError { throw error }
+        catch is CancellationError { throw CancellationError() }
+        catch {
+            let issue = Issue(stage: .read, path: file.fileKey, error: error)
+            if file.isMOV && (issue.code == .invalidMedia || issue.code == .videoRead) {
+                batch.unreadableMovies.append((file, issue))
+            } else {
+                try noteFailure(file, issue: issue)
                 batch.processed += 1
-                batch.issues.append(Issue(stage: .read, path: file.fileKey, error: error))
+                batch.issues.append(issue)
             }
-        }
-        // Ordinary items can be committed now. Pairing must see the entire directory.
-        if files.isEmpty {
-            for (id, group) in pairs {
-                if held.contains(id) { batch.processed += group.count }
-                else { ready.append(group) }
-            }
-            pairs.removeAll()
-            held.removeAll()
-        }
-        if batch.issues.contains(where: { $0.code == .other || $0.code == .videoRead }) {
-            try await reads.perform(folder.id) { [folder] in try folder.checkReadable() }
         }
     }
 }

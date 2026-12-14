@@ -1,6 +1,22 @@
 import SwiftUI
 
 extension ProgressSnapshot {
+    var headline: String {
+        if targets > 0 { return "\(phase.rawValue) · 新增 \(targets.formatted()) 项" }
+        if phase == .complete && message == nil { return "同步完成 · 无新增" }
+        return phase.rawValue
+    }
+
+    private var scanSummary: String {
+        let scope: String
+        switch sources.count {
+        case 0: scope = "本轮"
+        case 1: scope = (sources[0].sourceID as NSString).lastPathComponent
+        default: scope = "\(sources.count) 个来源"
+        }
+        return "\(scope) · 已处理 \(processed.formatted()) 项"
+    }
+
     var activity: String {
         if let message { return message }
         switch stage {
@@ -8,12 +24,12 @@ extension ProgressSnapshot {
             guard let total else { return "正在读取图库" }
             let format = IntegerFormatStyle<Int>.number.locale(Locale(identifier: "zh_CN"))
             return "正在建立图库索引 · 已检查 \(checked.formatted(format)) / \(total.formatted(format)) 项"
-        case .sources: return "已处理 \(processed) 项 · 已发现 \(discovered) 项"
+        case .sources: return scanSummary
         case .completion: return "正在核对替代照片和 Live Photo"
         case .idle:
             if phase == .paused { return "已完成的结果会保留" }
-            if phase == .waiting { return "部分项目需要重试，已保留同步进度" }
-            return "本轮已处理 \(processed) 项"
+            if phase == .waiting && sources.isEmpty { return "部分项目需要重试，已保留同步进度" }
+            return scanSummary
         }
     }
 
@@ -100,6 +116,7 @@ struct StatusIcon: View {
 
 struct SummaryView: View {
     let state: ProgressSnapshot
+    var detailed = false
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
@@ -109,8 +126,9 @@ struct SummaryView: View {
                     .frame(width: 32, height: 32)
                     .background(state.phase.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(state.phase.rawValue).font(.headline)
+                    Text(state.headline).font(.headline)
                     Text(state.activity).font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(state.message == nil ? 2 : nil).truncationMode(.middle)
                         .monospacedDigit().fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
@@ -129,17 +147,22 @@ struct SummaryView: View {
                     if state.conflicts > 0 { Text("\(state.conflicts) 组实况照片有冲突") }
                 }.foregroundStyle(.secondary).font(.caption)
             }
-            if state.stage != .library && state.discovered > 0 {
+            if detailed && state.stage != .library && state.discovered > 0 {
                 HStack {
+                    Text("已发现 \(state.discovered)")
+                    Spacer()
                     Text("已导入 \(state.imported)")
                     Spacer()
                     Text("跳过 \(state.skipped)")
                     Spacer()
-                    Text("已清理 \(state.retired)")
+                    Text("历史已导入 \(state.previous)")
                 }.font(.callout).monospacedDigit().foregroundStyle(.secondary)
                 if let exact = state.decisions["原件内容相同"], exact > 0 {
                     Text("跳过项中有 \(exact) 个原件内容相同").font(.caption).foregroundStyle(.secondary)
                 }
+            }
+            if detailed && state.recovered > 0 {
+                Text("已确认此前导入的 \(state.recovered) 个来源文件").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -149,6 +172,15 @@ struct SourceLabel: View {
     let folder: SourceFolder
     let state: ProgressSnapshot
 
+    private var progress: String? {
+        guard folder.enabled, let item = state.sources.first(where: { $0.sourceID == folder.id }) else { return nil }
+        switch item.state {
+        case .reading: return "已处理 \(item.processed.formatted()) 项 · 已发现 \(item.discovered.formatted()) 项"
+        case .finished: return "已处理 \(item.processed.formatted()) 项 · 已导入 \(item.imported.formatted()) · 跳过 \(item.skipped.formatted())"
+        default: return nil
+        }
+    }
+
     var body: some View {
         let issue = folder.enabled ? state.sourceStatus(folder.id) : nil
         HStack(spacing: 10) {
@@ -156,7 +188,9 @@ struct SourceLabel: View {
                 .foregroundStyle(issue == nil ? Color.accentColor : Color.orange).frame(width: 18)
             VStack(alignment: .leading, spacing: 3) {
                 Text(folder.id).lineLimit(1).truncationMode(.middle).help(folder.id)
-                if let issue { Text(issue).font(.caption).foregroundStyle(.secondary) }
+                if let subtitle = issue ?? progress {
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
                 if !folder.enabled { Text("已停用").font(.caption).foregroundStyle(.secondary) }
             }
         }.opacity(folder.enabled ? 1 : 0.6)
@@ -198,15 +232,10 @@ struct StatusMenu: View {
             if session.access == .authorized {
                 SummaryView(state: controller.snapshot)
                 CleanupLink(session: session, controller: controller)
-                if !controller.sources.isEmpty {
-                    Divider()
-                    ForEach(controller.sources.prefix(3)) { source in
-                        SourceLabel(folder: source, state: controller.snapshot)
-                    }
+                if !controller.snapshot.issues.isEmpty {
+                    Button("查看同步问题…") { session.showSettings() }.buttonStyle(.link)
                 }
-                if controller.sources.count > 3 || !controller.snapshot.issues.isEmpty {
-                    Button("查看所有来源和问题…") { session.showSettings() }.buttonStyle(.link)
-                }
+                Divider()
                 HStack {
                     Button("立即扫描") { controller.request(.manual) }
                         .disabled(controller.paused).buttonStyle(.borderedProminent)
@@ -214,7 +243,7 @@ struct StatusMenu: View {
                         if controller.paused { controller.resume() } else { controller.pause() }
                     }
                     Spacer()
-                    Button("设置…") { session.showSettings() }
+                    Button("管理来源…") { session.showSettings() }
                 }
             } else { AccessView(session: session) }
             Divider()

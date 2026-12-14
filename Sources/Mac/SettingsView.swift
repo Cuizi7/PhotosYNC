@@ -12,7 +12,7 @@ struct SettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if session.access == .authorized {
-                SummaryView(state: controller.snapshot)
+                SummaryView(state: controller.snapshot, detailed: true)
                 CleanupLink(session: session, controller: controller)
                 Divider()
                 folders

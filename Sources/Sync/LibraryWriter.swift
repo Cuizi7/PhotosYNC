@@ -102,7 +102,7 @@ final class LibraryWriter {
     private let timeout: Duration
     var lateSettlement: ((Intent, Outcome) -> Void)?
     var submittedRemoval: () -> Void = {}
-    private(set) var imported = 0
+    private(set) var imports = [String: Int]()
     private(set) var recovered = 0
     private(set) var targets = Set<String>()
 
@@ -122,7 +122,7 @@ final class LibraryWriter {
         case .rejected(let message): throw SyncProblem(message)
         case .saved(let id):
             // The local receipt has committed, even if the following lookup or verification fails.
-            imported += upload.files.count
+            for file in upload.files { imports[file.sourceID, default: 0] += 1 }
             if let id { targets.insert(id) }
             guard let id, let target = try await library.lookup(id) else { throw SyncInterrupted.libraryChanged }
             // PhotoKit copies asynchronously. If a source changed, retain the receipt but
@@ -203,8 +203,6 @@ final class LibraryWriter {
         }
         try store.confirm(intent, id: placeholder)
         recovered += files.count
-        imported += files.count
-        targets.insert(placeholder)
         return true
     }
 

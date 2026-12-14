@@ -31,7 +31,8 @@ struct SourceAnalyzer {
             let input = file.kind == .photo
                 ? try reads.openImage(file, progress) : Resource(file.url)
             if let known = prior.info, !needInfo { return (known, input) }
-            let info = try await Media.inspect(input.url, kind: file.kind, progress: progress)
+            let info = try await Media.inspect(input.url, kind: file.kind,
+                                               onPreciseTiming: { reads.beginPreciseTiming(file) }, progress: progress)
             return (info, input)
         }
         try check()

@@ -9,7 +9,8 @@ final class SyncLog: @unchecked Sendable {
     func append(_ result: ProgressSnapshot, round: String, elapsed: TimeInterval, trigger: Trigger = .manual) throws {
         let sources: [[String: Any]] = result.sources.enumerated().map { slot, progress in
             ["slot": slot + 1, "state": progress.state.rawValue, "discovered": progress.discovered,
-             "processed": progress.processed, "previous": progress.previous, "reasons": progress.reasons]
+             "processed": progress.processed, "previous": progress.previous, "imported": progress.imported,
+             "skipped": progress.skipped, "reasons": progress.reasons]
         }
         var event: [String: Any] = [
             "timestamp": ISO8601DateFormatter().string(from: Date()),
@@ -20,7 +21,7 @@ final class SyncLog: @unchecked Sendable {
             "discovered": result.discovered, "targets": result.targets, "recovered": result.recovered,
             "cleanup": result.cleanupCount,
             "limited": result.limited, "conflicts": result.conflicts,
-            "previous": result.sources.reduce(0) { $0 + $1.previous },
+            "previous": result.previous,
             "reasons": Dictionary(grouping: result.issues, by: \.diagnosticKey).mapValues(\.count),
             "decisions": result.decisions,
             "errors": Dictionary(grouping: result.issues, by: { $0.stage.rawValue }).mapValues(\.count)

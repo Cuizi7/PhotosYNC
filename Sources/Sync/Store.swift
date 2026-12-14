@@ -165,11 +165,11 @@ final class Store: @unchecked Sendable {
 
     // An overlap is a continuity check, not a public Photos library UUID.
     // Never accept a completely different catalog as evidence of mass deletion.
-    func checkContinuity(_ catalog: [Asset]) throws {
+    func checkContinuity(_ catalog: [Asset], areSharedAlbumCopies: (Set<String>) throws -> Bool) throws {
         let key = "catalogIDs"
         let previous = Set(try setting(key)?.components(separatedBy: "\n") ?? [])
         let ids = Set(catalog.map(\.id))
-        if previous.count >= 2 && ids.isDisjoint(with: previous) {
+        if previous.count >= 2, ids.isDisjoint(with: previous), try !areSharedAlbumCopies(previous) {
             throw SyncProblem("未找到上次图库中的项目，请确认系统照片图库是否已切换")
         }
         let sample = catalog.prefix(16).map(\.id)
