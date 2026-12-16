@@ -1,7 +1,5 @@
 import Foundation
 
-typealias RoundResult = ProgressSnapshot
-
 final class SyncRound {
     typealias EntryReader = (SourceFolder, [URL], SourceReads) async throws -> DirectoryPage
 
@@ -14,6 +12,7 @@ final class SyncRound {
     let reads: SourceReads
     private let requested: [CleanupGroup]
     private let confirmingEdits: Bool
+    private let otherSourcesOffline: Bool
     let listing: ((SourceFolder, URL) async throws -> DirectoryPage)?
     let readEntries: EntryReader
 
@@ -34,10 +33,12 @@ final class SyncRound {
         self.allowed = permit?.allowed ?? allowed
         requested = permit?.cleanup ?? []
         confirmingEdits = permit?.confirmingEdits == true
+        otherSourcesOffline = permit?.otherSourcesOffline ?? true
         index = LibraryIndex(store, library, encoder, budget: budget, allowed: self.allowed)
         analyzer = SourceAnalyzer(store: store, encoder: encoder, budget: budget, reads: reads,
                                   knownPhotos: index.exactPhotos, allowed: self.allowed)
-        writer = LibraryWriter(store, library, reads: reads, timeout: writeTimeout)
+        writer = LibraryWriter(store, library, reads: reads, timeout: writeTimeout,
+                               retryRejectedVideos: permit?.retryRejectedVideos == true)
         writer.lateSettlement = permit?.lateSettlement
         if let permit { writer.submittedRemoval = permit.submittedRemoval }
     }
@@ -46,10 +47,10 @@ final class SyncRound {
     private lazy var live = LivePhoto(index: index, writer: writer, analyzer: analyzer, sourceOrder: sourceOrder) { [unowned self] in
         try self.skip($0, reason: $1)
     }
-    private var progress = ProgressSnapshot()
+    private var progress = RoundResult()
     private var waiting = [PairGroup]()
 
-    func run(sources: [SourceFolder], report: (ProgressSnapshot) -> Void = { _ in }) async -> RoundResult {
+    func run(sources: [SourceFolder], report: (RoundResult) -> Void = { _ in }) async -> RoundResult {
         report(progress)
         do {
             try check()
@@ -75,7 +76,7 @@ final class SyncRound {
             try store.checkContinuity(catalog, areSharedAlbumCopies: library.areSharedAlbumCopies)
             try check()
             guard try writer.reconcile(catalog) else { throw SyncInterrupted.uncertain }
-            try await index.refresh(catalog) { snapshot in
+            progress = try await index.refresh(catalog) { snapshot in
                 self.progress = snapshot
                 report(snapshot)
             }
@@ -102,15 +103,15 @@ final class SyncRound {
             progress.cleanup = result.cleanup
             progress.addIssues(result.issues)
             try check()
-            progress.finishScan(modelAvailable: index.modelAvailable)
+            progress.finishScan(modelAvailable: index.modelAvailable, otherSourcesOffline: otherSourcesOffline)
         } catch is CancellationError {
             progress.phase = .paused
         } catch SyncInterrupted.uncertain {
             progress.waitForWrite((try? store.pending()?.0.kind) ?? (requested.isEmpty ? .create : .removal),
                                   submitted: store.awaitingRemoval)
         } catch SyncInterrupted.libraryChanged {
-            progress.phase = .waiting
-            progress.message = "等待“照片”更新已保存的项目"
+            progress.phase = .partial
+            progress.message = "已保存，待下次核对图库"
         } catch {
             progress.phase = .action
             progress.message = error.localizedDescription
@@ -143,12 +144,12 @@ final class SyncRound {
             do {
                 try await reads.perform(folder.id) { try folder.checkReadable() }
             } catch is CancellationError { throw CancellationError() }
-            catch { progress.issues.append(status.stop(error)) }
+            catch { progress.record(status.stop(error)) }
             progress.sources.append(status)
         }
     }
 
-    private func scan(_ roots: [SourceFolder], report: (ProgressSnapshot) -> Void) async throws {
+    private func scan(_ roots: [SourceFolder], report: (RoundResult) -> Void) async throws {
         let scans = roots.map { SourceScan($0, round: self) }
         var queue = scans.indices.map { (slot: $0, tracks: [SourceFile]()) }
         try await withThrowingTaskGroup(of: (Int, Result<FolderBatch?, Error>).self) { group in
@@ -174,7 +175,7 @@ final class SyncRound {
                     continue
                 case .failure(let error):
                     let issue = progress.sources[slot].stop(error)
-                    progress.issues.append(issue)
+                    progress.record(issue)
                 case .success(let batch?):
                     progress.sources[slot].state = .reading
                     record(batch, slot: slot)
@@ -194,10 +195,9 @@ final class SyncRound {
         progress.sources[slot].previous += batch.previous
         progress.sources[slot].skipped += batch.skipped
         progress.addIssues(batch.issues)
-        for issue in batch.issues { progress.sources[slot].reasons[issue.diagnosticKey, default: 0] += 1 }
     }
 
-    private func consume(_ jobs: [[Candidate]], slot: Int, report: (ProgressSnapshot) -> Void) async throws {
+    private func consume(_ jobs: [[Candidate]], slot: Int, report: (RoundResult) -> Void) async throws {
         var ordinary = [Candidate]()
         for group in jobs {
             try check()
@@ -215,24 +215,25 @@ final class SyncRound {
                     if let id = group.first?.info.liveID { waiting.append(PairGroup(id: id, inputs: group)) }
                 case .blocked:
                     let unknown = index.hasUnknownNative
-                    progress.issues.append(Issue(stage: .verify, path: group[0].file.fileKey,
+                    progress.record(Issue(stage: .verify, path: group[0].file.fileKey,
                         reason: unknown ? "等待核对已有实况照片" : "实况照片的版本或原件存在冲突",
-                        code: unknown ? .unverified : .pairConflict))
+                        code: unknown ? .unverified : .pairConflict, sourceID: group[0].file.sourceID))
                 }
-            } catch { try handle(error, file: group[0].file) }
+            } catch let issue as Issue { progress.record(issue) }
+            catch { try handle(error, file: group[0].file) }
         }
 
-        try await importReady(ordinary, slot: slot, report: report)
+        try await importReady(ordinary, report: report)
     }
 
     // Index changes are serialized here. Each video needs at most one track
     // inspection, performed by its directory worker alongside other sources.
     private func checkVideos(in batch: FolderBatch, scan: SourceScan, slot: Int,
-                             report: (ProgressSnapshot) -> Void) async throws -> [SourceFile] {
+                             report: (RoundResult) -> Void) async throws -> [SourceFile] {
         func fail(_ file: SourceFile, _ issue: Issue) throws {
             try scan.noteFailure(file, issue: issue)
             progress.sources[slot].processed += 1
-            recordReadIssue(issue, slot: slot)
+            progress.record(issue)
         }
         func unresolved(_ file: SourceFile, _ mode: LibraryIndex.MovieCheck) async throws -> Bool {
             do {
@@ -243,8 +244,8 @@ final class SyncRound {
                 try skip(file, reason: "原件内容相同")
                 progress.sources[slot].processed += 1
             } catch {
-                try requireFileError(error)
-                try fail(file, Issue(stage: .read, path: file.fileKey, error: error))
+                try SyncInterrupted.propagate(error)
+                try fail(file, Issue(stage: .read, file: file, error: error))
             }
             return false
         }
@@ -261,7 +262,7 @@ final class SyncRound {
     }
 
     private func compareMovie(_ file: SourceFile, check mode: LibraryIndex.MovieCheck,
-                              report: (ProgressSnapshot) -> Void) async throws -> ContentID? {
+                              report: (RoundResult) -> Void) async throws -> ContentID? {
         try check()
         let (content, issues) = try await index.prepareMovie(file, check: mode, analyzer: analyzer) { current, total in
             var state = progress
@@ -273,7 +274,7 @@ final class SyncRound {
         return content
     }
 
-    private func importReady(_ inputs: [Candidate], slot: Int, report: (ProgressSnapshot) -> Void) async throws {
+    private func importReady(_ inputs: [Candidate], report: (RoundResult) -> Void) async throws {
         let ordinary = BatchMatcher.prioritized(inputs)
         var batch = BatchMatcher()
         let matches = index.photoMatches(ordinary)
@@ -285,7 +286,7 @@ final class SyncRound {
                     if let id = try await compareMovie(file, check: .unpaired, report: report) {
                         input.analysis.content = id
                     }
-                } catch { try readFailure(error, file: file, slot: slot); continue }
+                } catch { try readFailure(error, file: file); continue }
             }
             try check()
             // An earlier save in this batch can establish an exact match.
@@ -307,7 +308,7 @@ final class SyncRound {
                 continue
             case .waitForOriginal:
                 try readFailure(SyncProblem("有可能相同的图库原件尚未核对，暂缓导入", code: .unverified),
-                                file: file, slot: slot)
+                                file: file)
                 continue
             case .save(let ids):
                 lower = ids
@@ -315,7 +316,7 @@ final class SyncRound {
             // Also retain a newly imported movie as exact history if Photos later loses the asset.
             if input.analysis.content == nil {
                 do { input.analysis.content = try await analyzer.content(of: file, input: Resource(file.url)) }
-                catch { try readFailure(error, file: file, slot: slot); continue }
+                catch { try readFailure(error, file: file); continue }
             }
             do {
                 let resource = Resource(file.url)
@@ -329,27 +330,16 @@ final class SyncRound {
         }
     }
 
-    private func requireFileError(_ error: Error) throws {
-        if error is SyncInterrupted || error is StorageError || error is CancellationError || error is LibraryUnavailable { throw error }
-    }
-
-    private func readFailure(_ error: Error, file: SourceFile, slot: Int) throws {
-        try requireFileError(error)
-        recordReadIssue(Issue(stage: .read, path: file.fileKey, error: error), slot: slot)
-    }
-
-    private func recordReadIssue(_ issue: Issue, slot: Int) {
-        progress.addIssues([issue])
-        progress.sources[slot].reasons[issue.diagnosticKey, default: 0] += 1
+    private func readFailure(_ error: Error, file: SourceFile) throws {
+        try SyncInterrupted.propagate(error)
+        progress.record(Issue(stage: .read, file: file, error: error))
     }
 
     private func handle(_ error: Error, file: SourceFile) throws {
-        if error is SyncInterrupted || error is StorageError || error is CancellationError || error is LibraryUnavailable { throw error }
+        try SyncInterrupted.propagate(error)
         let code = (error as? SyncProblem)?.code
         let verify = code == .pairConflict || code == .unverified
-        let issue = Issue(stage: verify ? .verify : .write, path: file.fileKey, error: error)
-        progress.addIssues([issue])
-        if let slot = sourceOrder[file.sourceID] { progress.sources[slot].reasons[issue.diagnosticKey, default: 0] += 1 }
+        progress.record(Issue(stage: verify ? .verify : .write, file: file, error: error))
     }
 
     private func skip(_ group: [Candidate], reason: String) throws {

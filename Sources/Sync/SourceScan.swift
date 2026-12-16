@@ -77,7 +77,7 @@ final class SourceScan {
             try check()
             if let limited = try analyzer.loadPrints(for: &group) {
                 batch.processed += group.count
-                batch.issues.append(Issue(stage: .read, path: limited.fileKey, error: MediaError.overBudget))
+                batch.issues.append(Issue(stage: .read, file: limited, error: MediaError.overBudget))
             } else {
                 batch.jobs.append(group)
             }
@@ -109,7 +109,7 @@ final class SourceScan {
                 throw failure
             }
             try await reads.perform(folder.id) { [folder] in try folder.checkReadable() }
-            batch.issues.append(Issue(stage: .directory, path: url.path, reason: error.localizedDescription, code: .subdirectory))
+            batch.issues.append(Issue(stage: .directory, path: url.path, reason: error.localizedDescription, code: .subdirectory, sourceID: folder.id))
             return
         }
         try check()
@@ -138,7 +138,7 @@ final class SourceScan {
                 if success.stamp != file.stamp {
                     batch.skipped += 1
                     batch.issues.append(Issue(stage: .read, path: file.fileKey,
-                                              reason: "已导入文件的属性发生变化，保留现有版本", code: .importedFileChanged))
+                                              reason: "已导入文件的属性发生变化，保留现有版本", code: .importedFileChanged, sourceID: file.sourceID))
                 }
             } else if file.kind == .video {
                 batch.videos.append(file)
@@ -162,7 +162,7 @@ final class SourceScan {
         } catch let error as StorageError { throw error }
         catch is CancellationError { throw CancellationError() }
         catch {
-            let issue = Issue(stage: .read, path: file.fileKey, error: error)
+            let issue = Issue(stage: .read, file: file, error: error)
             if file.isMOV && (issue.code == .invalidMedia || issue.code == .videoRead) {
                 batch.unreadableMovies.append((file, issue))
             } else {

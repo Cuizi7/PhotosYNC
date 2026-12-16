@@ -223,7 +223,7 @@ enum Change {
 
 enum Outcome: Equatable {
     case saved(String?)
-    case rejected(String)
+    case rejected(String, photosCode: Int? = nil)
     case unknown
 }
 

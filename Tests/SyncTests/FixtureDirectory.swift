@@ -104,12 +104,12 @@ class SyncTestCase: XCTestCase {
     }
 
     func scan(_ folders: [SourceFolder]? = nil, budget: Int = 2 << 30,
-              timeout: Duration = .seconds(60), report: (ProgressSnapshot) -> Void = { _ in }) async -> ProgressSnapshot {
+              timeout: Duration = .seconds(60), report: (RoundResult) -> Void = { _ in }) async -> RoundResult {
         await SyncRound(store: store, library: fake, encoder: encoder, budget: budget, writeTimeout: timeout)
             .run(sources: folders ?? [source], report: report)
     }
 
-    func clean(_ groups: [CleanupGroup], confirmingEdits: Bool = false, timeout: Duration = .seconds(60)) async -> ProgressSnapshot {
+    func clean(_ groups: [CleanupGroup], confirmingEdits: Bool = false, timeout: Duration = .seconds(60)) async -> RoundResult {
         let click = RunPermit(id: UUID().uuidString, cleanup: groups, confirmingEdits: confirmingEdits, submittedRemoval: {}) { _, _ in }
         return await SyncRound(store: store, library: fake, encoder: encoder, permit: click, writeTimeout: timeout)
             .run(sources: [])

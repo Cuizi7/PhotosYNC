@@ -1,6 +1,20 @@
 import XCTest
 
 final class IndexTests: SyncTestCase {
+    func testFullyCachedCatalogStillReportsAllCheckedWithoutReadingOriginals() async throws {
+        fake.add("plain.jpg", id: "still")
+        fake.add("above.mov", id: "movie")
+        let first = await scan()
+        XCTAssertEqual(first.checked, 2)
+        try await restart()
+        fake.reads.removeAll()
+        let warm = await scan()
+        XCTAssertEqual(warm.checked, 2)
+        XCTAssertEqual(warm.total, 2)
+        XCTAssertTrue(fake.reads.isEmpty)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
     func testResumeReadsOnlyUnfinishedOrChangedResources() async throws {
         fake.add("plain.jpg", id: "done")
         fake.add("paired.jpg", id: "edited")

@@ -364,7 +364,7 @@ final class PhotoKitLibrary: PhotoLibrary {
         switch failure.code {
         case .userCancelled, .accessRestricted, .accessUserDenied, .invalidResource, .missingResource,
              .changeNotSupported, .requestNotSupportedForAsset, .notEnoughSpace:
-            return .rejected(failure.localizedDescription)
+            return .rejected(failure.localizedDescription, photosCode: failure.code.rawValue)
         default: return .unknown
         }
     }

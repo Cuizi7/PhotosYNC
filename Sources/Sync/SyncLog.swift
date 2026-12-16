@@ -6,11 +6,15 @@ final class SyncLog: @unchecked Sendable {
 
     init(folder: URL) { self.folder = folder }
 
-    func append(_ result: ProgressSnapshot, round: String, elapsed: TimeInterval, trigger: Trigger = .manual) throws {
+    func append(_ result: RoundResult, round: String, elapsed: TimeInterval, trigger: Trigger = .manual) throws {
+        var bySource = [String: [String: Int]]()
+        for issue in result.issues {
+            if let id = issue.sourceID { bySource[id, default: [:]][issue.diagnosticKey, default: 0] += 1 }
+        }
         let sources: [[String: Any]] = result.sources.enumerated().map { slot, progress in
             ["slot": slot + 1, "state": progress.state.rawValue, "discovered": progress.discovered,
              "processed": progress.processed, "previous": progress.previous, "imported": progress.imported,
-             "skipped": progress.skipped, "reasons": progress.reasons]
+             "skipped": progress.skipped, "reasons": bySource[progress.sourceID] ?? [:]]
         }
         var event: [String: Any] = [
             "timestamp": ISO8601DateFormatter().string(from: Date()),
@@ -44,10 +48,14 @@ final class SyncLog: @unchecked Sendable {
         case .removal(let record): (inputs, retired) = (0, record.members.count)
         case .removals(let records): (inputs, retired) = (0, records.reduce(0) { $0 + $1.members.count })
         }
-        try write(["timestamp": ISO8601DateFormatter().string(from: Date()), "event": "lateSettlement",
-                   "round": round, "operation": intent.kind.rawValue, "result": saved ? "saved" : "rejected",
-                   "imported": saved ? inputs : 0, "retired": saved ? retired : 0,
-                   "targets": saved && intent.kind == .create ? 1 : 0])
+        var event: [String: Any] = [
+            "timestamp": ISO8601DateFormatter().string(from: Date()), "event": "lateSettlement",
+            "round": round, "operation": intent.kind.rawValue, "result": saved ? "saved" : "rejected",
+            "imported": saved ? inputs : 0, "retired": saved ? retired : 0,
+            "targets": saved && intent.kind == .create ? 1 : 0
+        ]
+        if intent.rejectedVideo(outcome) != nil { event["reason"] = Issue.Code.videoRejected.rawValue }
+        try write(event)
     }
 
     private func write(_ event: [String: Any]) throws {

@@ -4,7 +4,7 @@ import XCTest
 @MainActor
 final class PresentationTests: XCTestCase {
     func testVisibleProgress() async throws {
-        var state = ProgressSnapshot()
+        var state = RoundResult()
         XCTAssertNil(state.fraction)
         XCTAssertFalse(state.activity.isEmpty)
         state.total = 98_761
@@ -21,19 +21,21 @@ final class PresentationTests: XCTestCase {
     }
 
     func testOfflineDuringImport() {
-        let status = ProgressSnapshot(phase: .syncing, stage: .sources, issues: [
-            Issue(stage: .root, path: "/Volumes/NAS", reason: "network"),
-            Issue(stage: .read, path: "/Volumes/NAS/sub/a.jpg", reason: "unreadable"),
-            Issue(stage: .directory, path: "/Volumes/B/b", reason: "denied"),
-            Issue(stage: .read, path: "/Volumes/BB/other.jpg", reason: "other root")
+        let status = SyncIssues(items: [
+            Issue(stage: .root, path: "/Volumes/NAS", reason: "network", sourceID: "/Volumes/NAS"),
+            Issue(stage: .read, path: "/Volumes/NAS/sub/a.jpg", reason: "unreadable", sourceID: "/Volumes/NAS"),
+            Issue(stage: .directory, path: "/Volumes/B/b", reason: "denied", sourceID: "/Volumes/B"),
+            Issue(stage: .verify, path: "other.jpg", reason: "other root", sourceID: "/Volumes/BB"),
+            Issue(stage: .verify, path: "/Volumes/C/library.jpg", reason: "library")
         ])
         XCTAssertEqual(status.sourceStatus("/Volumes/NAS"), "来源目录不可用，等待恢复")
         XCTAssertEqual(status.sourceStatus("/Volumes/B"), "部分子目录不可用")
         XCTAssertEqual(status.sourceStatus("/Volumes/BB"), "1 项文件问题")
+        XCTAssertNil(status.sourceStatus("/Volumes/C"))
     }
 
     func testProgressNamesOneSourceOrReportsTheNumberOfSources() {
-        var state = ProgressSnapshot(phase: .syncing, stage: .sources, sources: [
+        var state = RoundResult(phase: .syncing, stage: .sources, sources: [
             SourceProgress(sourceID: "/Volumes/home/Vacation", discovered: 18, processed: 12, imported: 2)
         ])
         XCTAssertTrue(state.activity.contains("Vacation"))
@@ -54,31 +56,47 @@ final class PresentationTests: XCTestCase {
             attempts += 1
             throw SyncProblem("must stay isolated")
         }
-        await waitFor(demo.controller) { $0.fraction != nil && $0.cleanupCount > 0 }
+        await waitFor(demo.controller) { $0.round.fraction != nil && $0.round.cleanupCount > 0 }
         XCTAssertEqual(attempts, 0)
         XCTAssertTrue(demo.demo)
         let menu = StatusMenu(session: demo)
-        let settings = SettingsView(session: demo)
+        let settings = SettingsView(session: demo, appInfo: ["CFBundleShortVersionString": "0.5.2", "CFBundleVersion": "38"])
+        let denied = try DesktopSession.demoSession(access: .denied)
+        let unauthorized = SettingsView(session: denied, appInfo: ["CFBundleShortVersionString": "1.2.3", "CFBundleVersion": "456"])
         XCTAssertFalse(demo.login)
+        let folder = SourceFolder(URL(fileURLWithPath: "/Samples/2022"))
+        let live = RoundResult(phase: .complete, stage: .idle, targets: 67,
+            decisions: ["原件内容相同": 24], sources: [
+                SourceProgress(sourceID: folder.id, state: .finished, discovered: 132, processed: 132,
+                               imported: 108, skipped: 24)
+            ])
+        XCTAssertEqual(live.headline, "同步完成 · 新增 67 项")
+        XCTAssertEqual(live.activity, "2022 · 已处理 132 项")
         for theme in [ColorScheme.light, .dark] {
-            let recent = ProgressSnapshot(phase: .complete, stage: .idle, targets: 18, sources: [
+            try render(VStack(alignment: .leading, spacing: 16) {
+                SummaryView(state: ProgressSnapshot(live), detailed: true)
+                SourceLabel(folder: folder, state: ProgressSnapshot(live))
+            }.frame(width: 506).padding().background(Color(nsColor: .windowBackgroundColor)),
+                       name: "live-counts", theme: theme)
+            let recent = RoundResult(phase: .complete, stage: .idle, targets: 18, sources: [
                 SourceProgress(sourceID: "/Volumes/NAS/旅行照片", discovered: 18, processed: 18, imported: 18)
             ])
-            try render(SummaryView(state: recent).frame(width: 320).padding().background(Color(nsColor: .windowBackgroundColor)),
+            try render(SummaryView(state: ProgressSnapshot(recent)).frame(width: 320).padding().background(Color(nsColor: .windowBackgroundColor)),
                        name: "new-source", theme: theme)
-            let total = ProgressSnapshot(phase: .syncing, stage: .sources, targets: 18, decisions: ["原件内容相同": 10468],
+            let total = RoundResult(phase: .syncing, stage: .sources, targets: 18, decisions: ["原件内容相同": 10468],
                                          sources: [
                                             SourceProgress(sourceID: "/1", discovered: 14_787, processed: 9_945, previous: 13, skipped: 9927),
                                             SourceProgress(sourceID: "/2", discovered: 24, processed: 24, skipped: 24),
                                             SourceProgress(sourceID: "/3", discovered: 1222, processed: 1222, previous: 702, skipped: 520)
                                          ] + recent.sources)
-            try render(SummaryView(state: total).frame(width: 320).padding().background(Color(nsColor: .windowBackgroundColor)),
+            try render(SummaryView(state: ProgressSnapshot(total)).frame(width: 320).padding().background(Color(nsColor: .windowBackgroundColor)),
                        name: "all-sources", theme: theme)
-            try render(SummaryView(state: total, detailed: true).frame(width: 506).padding().background(Color(nsColor: .windowBackgroundColor)),
+            try render(SummaryView(state: ProgressSnapshot(total), detailed: true).frame(width: 506).padding().background(Color(nsColor: .windowBackgroundColor)),
                        name: "counts", theme: theme)
             try render(menu, name: "menu", theme: theme)
             try render(settings, name: "settings", theme: theme)
-            try render(CleanupReview(session: demo, groups: demo.controller.snapshot.cleanup),
+            try render(unauthorized, name: "settings-unauthorized", theme: theme)
+            try render(CleanupReview(session: demo, groups: demo.controller.snapshot.round.cleanup),
                        name: "cleanup", theme: theme)
             let keep = Asset(id: "large", name: "IMG_0006.HEIC", kind: .photo, revision: "1", live: true)
             let old = Asset(id: "copy", name: keep.name, kind: .photo, revision: nil, live: true)

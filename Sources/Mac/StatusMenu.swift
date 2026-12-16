@@ -1,6 +1,6 @@
 import SwiftUI
 
-extension ProgressSnapshot {
+extension RoundResult {
     var headline: String {
         if targets > 0 { return "\(phase.rawValue) · 新增 \(targets.formatted()) 项" }
         if phase == .complete && message == nil { return "同步完成 · 无新增" }
@@ -28,36 +28,37 @@ extension ProgressSnapshot {
         case .completion: return "正在核对替代照片和 Live Photo"
         case .idle:
             if phase == .paused { return "已完成的结果会保留" }
-            if phase == .waiting && sources.isEmpty { return "部分项目需要重试，已保留同步进度" }
             return scanSummary
         }
     }
+}
 
-    func sourceStatus(_ path: String) -> String? {
-        if let stalled = issues.first(where: { $0.stage == .stalled && $0.path == path }) { return stalled.reason }
-        if issues.contains(where: { $0.stage == .root && $0.path == path }) { return "来源目录不可用，等待恢复" }
-        let related = issues.filter { $0.path.hasPrefix(path + "/") }
+extension SyncIssues {
+    func sourceStatus(_ sourceID: String) -> String? {
+        let related = items.filter { $0.sourceID == sourceID }
+        if let stalled = related.first(where: { $0.stage == .stalled }) { return stalled.reason }
+        if related.contains(where: { $0.stage == .root }) { return "来源目录不可用，等待恢复" }
         if related.contains(where: { $0.stage == .directory }) { return "部分子目录不可用" }
-        let files = Set(related.filter { $0.stage == .read || $0.stage == .write }.map(\.path))
+        let files = Set(related.filter { $0.stage == .read || $0.stage == .write || $0.stage == .verify }.map(\.path))
         return files.isEmpty ? nil : "\(files.count) 项文件问题"
     }
 }
 
-extension ProgressSnapshot.Phase {
+extension RoundResult.Phase {
     var symbol: String {
         switch self {
         case .preparing: return "photo.stack"
         case .syncing: return "arrow.triangle.2.circlepath"
         case .paused: return "pause.fill"
         case .action, .partial: return "exclamationmark"
-        case .waiting: return "hourglass"
+        case .offline, .awaitingPhotos: return "hourglass"
         case .complete: return "checkmark"
         }
     }
 
     var color: Color {
         switch self {
-        case .waiting, .action, .partial: return .orange
+        case .offline, .awaitingPhotos, .action, .partial: return .orange
         case .complete: return .green
         case .paused: return .secondary
         default: return .accentColor
@@ -72,7 +73,7 @@ struct StatusIcon: View {
     @ObservedObject var controller: SyncController
 
     var body: some View {
-        let phase = session.access == .authorized ? controller.snapshot.phase : .action
+        let phase = session.access == .authorized ? controller.snapshot.round.phase : .action
         let glyph = controller.sources.isEmpty && phase == .action && session.access == .authorized ? "plus" : phase.symbol
         Image(nsImage: Self.ribbon(glyph)).accessibilityLabel("PhotosYNC · \(phase.rawValue)")
     }
@@ -118,28 +119,29 @@ struct SummaryView: View {
     let state: ProgressSnapshot
     var detailed = false
     var body: some View {
+        let round = state.round
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Image(systemName: state.phase.symbol)
+                Image(systemName: round.phase.symbol)
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(state.phase.color)
+                    .foregroundStyle(round.phase.color)
                     .frame(width: 32, height: 32)
-                    .background(state.phase.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+                    .background(round.phase.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(state.headline).font(.headline)
-                    Text(state.activity).font(.callout).foregroundStyle(.secondary)
-                        .lineLimit(state.message == nil ? 2 : nil).truncationMode(.middle)
+                    Text(round.headline).font(.headline)
+                    Text(round.activity).font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(round.message == nil ? 2 : nil).truncationMode(.middle)
                         .monospacedDigit().fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
             }
-            if state.stage == .library, let fraction = state.fraction {
-                ProgressView(value: fraction).progressViewStyle(.linear).tint(state.phase.color)
-            } else if state.stage != .idle && state.phase != .paused {
+            if round.stage == .library, let fraction = round.fraction {
+                ProgressView(value: fraction).progressViewStyle(.linear).tint(round.phase.color)
+            } else if round.stage != .idle && round.phase != .paused {
                 ProgressView().progressViewStyle(.linear).controlSize(.small)
             }
-            if state.stage == .library && state.retryCount > 0 {
-                Text("\(state.retryCount) 项待重试").foregroundStyle(.secondary).font(.caption)
+            if round.stage == .library && round.retryCount > 0 {
+                Text("\(round.retryCount) 项待重试").foregroundStyle(.secondary).font(.caption)
             }
             if state.limited > 0 || state.conflicts > 0 {
                 HStack {
@@ -147,22 +149,12 @@ struct SummaryView: View {
                     if state.conflicts > 0 { Text("\(state.conflicts) 组实况照片有冲突") }
                 }.foregroundStyle(.secondary).font(.caption)
             }
-            if detailed && state.stage != .library && state.discovered > 0 {
-                HStack {
-                    Text("已发现 \(state.discovered)")
-                    Spacer()
-                    Text("已导入 \(state.imported)")
-                    Spacer()
-                    Text("跳过 \(state.skipped)")
-                    Spacer()
-                    Text("历史已导入 \(state.previous)")
-                }.font(.callout).monospacedDigit().foregroundStyle(.secondary)
-                if let exact = state.decisions["原件内容相同"], exact > 0 {
+            if detailed && round.stage != .library && round.discovered > 0 {
+                Text("已发现 \(round.discovered) · 跳过 \(round.skipped)")
+                    .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                if let exact = round.decisions["原件内容相同"], exact > 0 {
                     Text("跳过项中有 \(exact) 个原件内容相同").font(.caption).foregroundStyle(.secondary)
                 }
-            }
-            if detailed && state.recovered > 0 {
-                Text("已确认此前导入的 \(state.recovered) 个来源文件").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -173,16 +165,16 @@ struct SourceLabel: View {
     let state: ProgressSnapshot
 
     private var progress: String? {
-        guard folder.enabled, let item = state.sources.first(where: { $0.sourceID == folder.id }) else { return nil }
+        guard folder.enabled, let item = state.round.sources.first(where: { $0.sourceID == folder.id }) else { return nil }
         switch item.state {
         case .reading: return "已处理 \(item.processed.formatted()) 项 · 已发现 \(item.discovered.formatted()) 项"
-        case .finished: return "已处理 \(item.processed.formatted()) 项 · 已导入 \(item.imported.formatted()) · 跳过 \(item.skipped.formatted())"
+        case .finished: return "已处理 \(item.processed.formatted()) 项 · 跳过 \(item.skipped.formatted())"
         default: return nil
         }
     }
 
     var body: some View {
-        let issue = folder.enabled ? state.sourceStatus(folder.id) : nil
+        let issue = folder.enabled ? state.issues.sourceStatus(folder.id) : nil
         HStack(spacing: 10) {
             Image(systemName: issue == nil ? "folder.fill" : "exclamationmark.triangle.fill")
                 .foregroundStyle(issue == nil ? Color.accentColor : Color.orange).frame(width: 18)
@@ -232,7 +224,7 @@ struct StatusMenu: View {
             if session.access == .authorized {
                 SummaryView(state: controller.snapshot)
                 CleanupLink(session: session, controller: controller)
-                if !controller.snapshot.issues.isEmpty {
+                if !controller.snapshot.issues.items.isEmpty {
                     Button("查看同步问题…") { session.showSettings() }.buttonStyle(.link)
                 }
                 Divider()

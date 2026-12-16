@@ -12,7 +12,7 @@ final class RoundTests: SyncTestCase {
             return page
         })
         let result = await sync.run(sources: [source])
-        XCTAssertEqual(result.recoveryRoots, [source.id])
+        XCTAssertEqual(ProgressSnapshot(result).recoveryRoots, [source.id])
         XCTAssertTrue(fake.writes.isEmpty)
     }
 
@@ -101,7 +101,7 @@ final class RoundTests: SyncTestCase {
         XCTAssertEqual(Set(result.issues.map(\.stage)), [.root, .directory, .read])
         XCTAssertEqual(result.sources.map(\.state), [.finished, .finished, .offline])
         XCTAssertEqual(result.processed, result.discovered)
-        XCTAssertEqual(result.phase, .waiting)
+        XCTAssertEqual(result.phase, .partial)
     }
 
     func testSystemDirectoryTimeoutDoesNotClaimThatTheRootIsOffline() async throws {
@@ -110,6 +110,7 @@ final class RoundTests: SyncTestCase {
         })
         let snapshot = await round.run(sources: [source])
         XCTAssertEqual(snapshot.sources.first?.state, .stalled)
+        XCTAssertEqual(snapshot.headline, "本轮已结束")
         XCTAssertEqual(snapshot.issues.map(\.code), [.sourceTimeout])
         XCTAssertEqual(snapshot.issues.map(\.stage), [.stalled])
     }
@@ -204,7 +205,7 @@ final class RoundTests: SyncTestCase {
         let path = try disk.put("a/damaged.jpg", "corrupt.heic")
         var now: TimeInterval = 0
         let reads = SourceReads(clock: { now })
-        func run() async -> ProgressSnapshot {
+        func run() async -> RoundResult {
             await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
         }
         let broken = await run()
@@ -247,7 +248,7 @@ final class RoundTests: SyncTestCase {
             }
             return Resource(file.url)
         })
-        func run() async -> ProgressSnapshot {
+        func run() async -> RoundResult {
             await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
         }
         let first = await run()
@@ -380,11 +381,11 @@ final class RoundTests: SyncTestCase {
         try fm.setAttributes([.posixPermissions: 0o400], ofItemAtPath: parent.path)
         var now: TimeInterval = 0
         let reads = SourceReads(clock: { now })
-        func run() async -> ProgressSnapshot {
+        func run() async -> RoundResult {
             await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
         }
         let partial = await run()
-        XCTAssertEqual(partial.phase, .waiting)
+        XCTAssertEqual(partial.phase, .partial)
         XCTAssertEqual(partial.sources.first?.state, .finished)
         XCTAssertEqual(fake.writes, [["healthy.mov"]])
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
@@ -444,7 +445,7 @@ final class RoundTests: SyncTestCase {
 
         let missing = SourceFolder(disk.root.appendingPathComponent("offline"))
         let mixed = await scan([source, missing])
-        XCTAssertEqual(mixed.phase, .waiting)
+        XCTAssertEqual(mixed.phase, .partial)
         XCTAssertEqual(mixed.skipped, 1)
         XCTAssertEqual(fake.physicalWrites, 1)
     }
@@ -457,13 +458,13 @@ final class RoundTests: SyncTestCase {
             if let pressure { throw pressure }
             return Resource(file.url)
         })
-        func run() async -> ProgressSnapshot {
+        func run() async -> RoundResult {
             await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
         }
         for error in [MediaError.memoryBusy, .spaceBusy] {
             pressure = error
             let busy = await run()
-            XCTAssertEqual(busy.phase, .waiting)
+            XCTAssertEqual(busy.phase, .partial)
             XCTAssertEqual(busy.limited, 0)
             XCTAssertEqual(busy.sources.first?.state, .finished)
             XCTAssertEqual(fake.writes, [["clip.mov"]])

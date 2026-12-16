@@ -248,7 +248,7 @@ final class CleanupTests: SyncTestCase {
         try disk.put("a/new.mov", "above.mov")
         fake.result = nil
         let pending = await scan()
-        XCTAssertEqual(pending.phase, .waiting)
+        XCTAssertEqual(pending.headline, "等待 Photos 确认")
         XCTAssertEqual(pending.pending, .removal)
         XCTAssertEqual(fake.physicalWrites, 1)
     }

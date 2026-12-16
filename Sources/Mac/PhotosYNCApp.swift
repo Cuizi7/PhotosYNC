@@ -17,11 +17,11 @@ final class DesktopSession: ObservableObject {
     private var settings: NSWindow?
     private var observers = [NSObjectProtocol]()
 
-    private init(controller: SyncController, demo: Bool = false) {
+    private init(controller: SyncController, demoAccess: PHAuthorizationStatus? = nil) {
         self.controller = controller
-        self.demo = demo
-        if demo {
-            access = .authorized
+        demo = demoAccess != nil
+        if let demoAccess {
+            access = demoAccess
         } else {
             refreshSystemState()
             let wake = NSWorkspace.shared.notificationCenter.addObserver(
@@ -40,6 +40,10 @@ final class DesktopSession: ObservableObject {
 
     static func open(arguments: [String], production: () throws -> DesktopSession) throws -> DesktopSession {
         guard arguments.contains("--demo") else { return try production() }
+        return try demoSession(access: .authorized)
+    }
+
+    static func demoSession(access: PHAuthorizationStatus) throws -> DesktopSession {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let store = try Store(at: root.appendingPathComponent("demo.sqlite")) {
@@ -56,12 +60,12 @@ final class DesktopSession: ObservableObject {
                   Asset(id: "movie", name: "IMG_0828.MOV", kind: .video, revision: "1")],
             evidence: .live(pair, natives: [target]))
         let controller = try SyncController(store: store, automatic: false) { _, _, _, _ in
-            ProgressSnapshot(total: 98_761, checked: 3_420, retryCount: 2, issues: [
-                Issue(stage: .root, path: paths[1], reason: "网络目录暂时不可用"),
-                Issue(stage: .read, path: paths[2] + "/2024/11/Scan_0128.jpg", reason: "读取文件失败")
+            RoundResult(total: 98_761, checked: 3_420, retryCount: 2, issues: [
+                Issue(stage: .root, path: paths[1], reason: "网络目录暂时不可用", sourceID: paths[1]),
+                Issue(stage: .read, path: paths[2] + "/2024/11/Scan_0128.jpg", reason: "读取文件失败", sourceID: paths[2])
             ], cleanup: [example])
         }
-        return DesktopSession(controller: controller, demo: true)
+        return DesktopSession(controller: controller, demoAccess: access)
     }
 
     static func production() throws -> DesktopSession {
@@ -90,7 +94,7 @@ final class DesktopSession: ObservableObject {
         let wasDenied = access != .authorized
         access = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         login = SMAppService.mainApp.status == .enabled
-        if wasDenied && access == .authorized && controller.active == nil { controller.request(.start) }
+        if wasDenied && access == .authorized && !controller.isRunning { controller.request(.start) }
     }
 
     func authorize() {
@@ -133,7 +137,7 @@ final class DesktopSession: ObservableObject {
 
     func showCleanup() {
         showSettings()
-        review = Review(groups: controller.snapshot.cleanup)
+        review = Review(groups: controller.snapshot.round.cleanup)
     }
 
     func revealLog() {

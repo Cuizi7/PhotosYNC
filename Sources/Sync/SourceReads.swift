@@ -143,7 +143,7 @@ final class SourceReads: @unchecked Sendable {
                     return read.limit
                 }
                 if let limit {
-                    let problem = key == root ? SyncProblem("目录读取超时，等待恢复", code: .sourceTimeout)
+                    let problem = key == root ? SyncProblem("目录读取超时，稍后重试", code: .sourceTimeout)
                         : SyncProblem("文件读取 \(Int(limit)) 秒无进展，已暂缓此文件", code: .fileTimeout)
                     continuation.yield(.failure(problem))
                     continuation.finish()

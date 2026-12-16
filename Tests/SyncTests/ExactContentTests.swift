@@ -1,7 +1,21 @@
 import ImageIO
 import XCTest
+import Photos
 
 final class ExactContentTests: SyncTestCase {
+    func testNewExactMatchTakesPrecedenceOverPreviousVideoRejection() async throws {
+        try disk.put("a/local.mov", "above.mov")
+        fake.result = PhotoKitLibrary.failure(PHPhotosError(.invalidResource))
+        let rejected = await scan()
+        XCTAssertEqual(rejected.issues.map(\.diagnosticKey), ["videoRejected/3302"])
+        fake.add("above.mov", id: "external")
+        fake.result = nil
+        let matched = await scan()
+        XCTAssertEqual(matched.decisions["原件内容相同"], 1)
+        XCTAssertTrue(matched.issues.isEmpty)
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
     func testOrdinaryMovieWithOnlyLegacyMetadataSkipsOnFirstHashBackfill() async throws {
         // The old index recognized the clip, but this system cannot parse it.
         let movie = fake.add("corrupt.mov", id: "old")
@@ -307,7 +321,7 @@ final class ExactContentTests: SyncTestCase {
         try gif("a/copy.gif")
         try disk.put("a/other.jpg")
         let first = await scan()
-        XCTAssertEqual(first.phase, .waiting)
+        XCTAssertEqual(first.phase, .partial)
         XCTAssertEqual(fake.writes, [["other.jpg"]])
         fake.denied = [:]
         let next = await scan()
@@ -482,7 +496,7 @@ final class ExactContentTests: SyncTestCase {
     }
 
     // All three originals differ. The 15×15 file is largest in bytes.
-    private func competingPhotos(reverse: Bool = false, permit: RunPermit? = nil) async throws -> ProgressSnapshot {
+    private func competingPhotos(reverse: Bool = false, permit: RunPermit? = nil) async throws -> RoundResult {
         let small = try smallerJPEG("plain.jpg")
         try (Data(contentsOf: small) + Data(count: 128)).write(to: source.root.appendingPathComponent("small.jpg"))
         try disk.put("a/other.jpg")

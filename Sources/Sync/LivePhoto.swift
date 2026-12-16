@@ -10,7 +10,13 @@ struct CleanupSummary {
     var cleanup: [CleanupGroup] = []
     var issues: [Issue] = []
 }
-enum SyncInterrupted: Error { case uncertain, libraryChanged }
+enum SyncInterrupted: Error {
+    case uncertain, libraryChanged
+
+    static func propagate(_ error: Error) throws {
+        if error is SyncInterrupted || error is StorageError || error is CancellationError || error is LibraryUnavailable { throw error }
+    }
+}
 
 struct LivePhoto {
     let index: LibraryIndex
@@ -31,15 +37,21 @@ struct LivePhoto {
             return .resolved
         }
         if let target = native.first {
-            guard !index.hasUnknownNative else { return .blocked }
-            // Never collapse the two halves against different assets.
-            if try await exactTarget(inputs, among: native) {
-                try onSkip(inputs, "原件内容相同")
-                return .resolved
+            do {
+                guard !index.hasUnknownNative else { return .blocked }
+                // Never collapse the two halves against different assets.
+                if try await exactTarget(inputs, among: native) {
+                    try onSkip(inputs, "原件内容相同")
+                    return .resolved
+                }
+                if native.count > 1 || Set(inputs.map(\.info.kind)).count == 2 { return .deferUntilEnd }
+                guard target.inUserLibrary, !target.protected, known == nil || known?.target == target.id else { return .blocked }
+                return try await reuse(target, id: id, inputs: inputs, known: known)
+            } catch let issue as Issue { throw issue }
+            catch {
+                try SyncInterrupted.propagate(error)
+                throw Issue(stage: .verify, path: native.count == 1 ? target.name : id, error: error)
             }
-            if native.count > 1 || Set(inputs.map(\.info.kind)).count == 2 { return .deferUntilEnd }
-            guard target.inUserLibrary, !target.protected, known == nil || known?.target == target.id else { return .blocked }
-            return try await reuse(target, id: id, inputs: inputs, known: known)
         }
         let kinds = Set(inputs.map(\.info.kind) + members.map(\.kind))
         if kinds.count < 2 { return .ordinary }
@@ -64,7 +76,7 @@ struct LivePhoto {
             }
             if let movie = movies.first {
                 if let size = target.resourceSizes[.motion], size != movie.file.byteCount { continue }
-                if motion == nil { motion = try await analyzer.content(of: movie.file, input: Resource(movie.file.url)) }
+                if motion == nil { motion = try await content(of: movie.file) }
                 if observed != nil || index.signature(target, .motion) == nil {
                     try await index.loadContent(target, .motion)
                 }
@@ -109,10 +121,24 @@ struct LivePhoto {
     private func skipCopies(_ copies: [Candidate]) async throws {
         for item in copies {
             try index.check()
-            try await writer.reads.validate(item.file)
+            try await read(item.file, writer.reads.validate)
         }
         try index.check()
         if !copies.isEmpty { try onSkip(copies, "视觉匹配且尺寸覆盖") }
+    }
+
+    // Verification mixes Photos resources with source files. Keep the owner of a
+    // failed source read even when the rest of the pair is reviewed later.
+    private func read<T>(_ file: SourceFile, _ operation: (SourceFile) async throws -> T) async throws -> T {
+        do { return try await operation(file) }
+        catch {
+            try SyncInterrupted.propagate(error)
+            throw Issue(stage: .read, file: file, error: error)
+        }
+    }
+
+    private func content(of file: SourceFile) async throws -> ContentID {
+        try await read(file) { try await analyzer.content(of: $0, input: Resource($0.url)) }
     }
 
     private func reuse(_ target: Asset, id: String, inputs: [Candidate], known: PairRecord?,
@@ -164,16 +190,23 @@ struct LivePhoto {
         return .resolved
     }
 
+    private func pairConflict(_ groups: [PairGroup], _ reason: String) -> Issue {
+        let file = groups.count == 1 ? groups.first?.inputs.first?.file : nil
+        return Issue(stage: .verify, path: file?.fileKey ?? groups.first?.id ?? "实况照片", reason: reason,
+                     code: .pairConflict, sourceID: file?.sourceID)
+    }
+
     // Keep each movie attached to its own directory's representative still.
     private func winningPair(_ groups: [PairGroup], over current: LiveVersion?) throws -> [Candidate]? {
-        let conflict = SyncProblem("实况照片的版本或原件存在冲突", code: .pairConflict)
+        let reason = "实况照片的版本或原件存在冲突"
+        let conflict = pairConflict(groups, reason)
         var pairs = [(photo: Candidate, movie: Candidate, fp: Fingerprint, quality: PhotoQuality)]()
         for group in groups {
             let movies = group.inputs.filter { $0.info.kind == .video }
             guard let movie = movies.first else { continue }
             guard movies.count == 1,
                   let photo = representativeStill(group.inputs.filter { $0.info.kind == .photo }),
-                  let fp = photo.analysis.print else { throw conflict }
+                  let fp = photo.analysis.print else { throw pairConflict([group], reason) }
             pairs.append((photo, movie, fp, PhotoQuality(fp, bytes: photo.file.byteCount + movie.file.byteCount)))
         }
         guard let winner = pairs.sorted(by: {
@@ -200,7 +233,7 @@ struct LivePhoto {
 
     private func skipPairedCopies(_ copies: [Candidate]) async throws {
         let movies = copies.filter { $0.info.kind == .video }
-        for movie in movies { try await writer.reads.validate(movie.file) }
+        for movie in movies { try await read(movie.file, writer.reads.validate) }
         try await skipCopies(copies.filter { $0.info.kind == .photo })
         if !movies.isEmpty { try onSkip(movies, "已有对应实况照片") }
     }
@@ -216,7 +249,7 @@ struct LivePhoto {
         guard groups.contains(where: \.complete) else {
             let prior = known?.target == best.asset.id ? known : nil
             if try await reuse(best.asset, id: id, inputs: sources, known: prior, verified: best) == .blocked {
-                throw SyncProblem("独立来源与保留的实况原件不匹配", code: .pairConflict)
+                throw pairConflict(groups, "独立来源与保留的实况原件不匹配")
             }
             return selection
         }
@@ -291,9 +324,8 @@ struct LivePhoto {
             do {
                 selection = try await compareSources(id, comparison, selection, known: record)
                 record = try index.store.pair(id)
-            } catch let conflict as SyncProblem where conflict.code == .pairConflict {
-                let path = comparison.first?.inputs.first?.file.fileKey ?? id
-                issues.append(Issue(stage: .verify, path: path, error: conflict))
+            } catch let issue as Issue where issue.code == .pairConflict {
+                issues.append(issue)
             }
         }
         if initialEdits != record?.replacedEdits {
@@ -314,21 +346,26 @@ struct LivePhoto {
                 if let group = try await review(identity, sources, singles, issues: &result.issues) {
                     result.cleanup.append(group)
                 }
-            } catch let error as SyncInterrupted { throw error }
-            catch let error as LibraryUnavailable { throw error }
-            catch let error as StorageError { throw error }
-            catch is CancellationError { throw CancellationError() }
-            catch {
-                let path = singles.first?.name ?? sources.first?.inputs.first?.file.name ?? natives(identity).first?.name ?? identity
-                result.issues.append(Issue(stage: .verify, path: path, error: error))
+            } catch let issue as Issue {
+                result.issues.append(issue)
+            } catch {
+                try SyncInterrupted.propagate(error)
+                if let problem = error as? SyncProblem, problem.code == .pairConflict, !sources.isEmpty {
+                    result.issues.append(pairConflict(sources, problem.localizedDescription))
+                } else {
+                    let path = singles.first?.name ?? natives(identity).first?.name ?? identity
+                    result.issues.append(Issue(stage: .verify, path: path, error: error))
+                }
             }
         }
         return result
     }
 
     private func matches(_ file: SourceFile, _ original: Resource) async throws -> Bool {
-        try await writer.reads.perform(file, for: .comparison) { [allowed = index.allowed] progress in
-            try Resource(file.url).hasSameBytes(as: original, allowed: allowed, progressed: progress)
+        try await read(file) { source in
+            try await writer.reads.perform(source, for: .comparison) { [allowed = index.allowed] progress in
+                try Resource(source.url).hasSameBytes(as: original, allowed: allowed, progressed: progress)
+            }
         }
     }
 
@@ -336,7 +373,10 @@ struct LivePhoto {
         try index.check()
         let files = inputs.filter { $0.info.kind == kind }
         let originals = old.filter { $0.kind == kind }
-        guard files.count <= 1, originals.count <= 1 else { throw SyncProblem("同一实况照片存在多个版本", code: .pairConflict) }
+        guard files.count <= 1 else { throw SyncProblem("同一实况照片存在多个版本", code: .pairConflict) }
+        if originals.count > 1 {
+            throw Issue(stage: .verify, path: originals[0].name, reason: "图库中同一实况照片存在多个版本", code: .pairConflict)
+        }
         if let asset = originals.first {
             let resource = try await index.resource(asset, part: .original)
             if let input = files.first, try await !matches(input.file, resource) {
@@ -362,7 +402,7 @@ struct LivePhoto {
         try index.check()
         var movieContent = videos.first?.analysis.content
         if let movie = videos.first, movieContent == nil {
-            movieContent = try await analyzer.content(of: movie.file, input: Resource(movie.file.url))
+            movieContent = try await content(of: movie.file)
         }
         let members = index.members(of: id).map { replacing?.assets[$0.id] ?? $0 }
         let edited = members.filter { $0.edited && $0.kind == .photo }.map(\.id)

@@ -3,10 +3,17 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var session: DesktopSession
     @ObservedObject var controller: SyncController
+    private let version: String?
 
-    init(session: DesktopSession) {
+    init(session: DesktopSession, appInfo: [String: Any]? = Bundle.main.infoDictionary) {
         self.session = session
         controller = session.controller
+        if let release = appInfo?["CFBundleShortVersionString"] as? String,
+           let build = appInfo?["CFBundleVersion"] as? String {
+            version = "v\(release) (\(build))"
+        } else {
+            version = nil
+        }
     }
 
     var body: some View {
@@ -16,7 +23,7 @@ struct SettingsView: View {
                 CleanupLink(session: session, controller: controller)
                 Divider()
                 folders
-                if !controller.snapshot.issues.isEmpty { diagnostics }
+                if !controller.snapshot.issues.items.isEmpty { diagnostics }
             } else {
                 AccessView(session: session)
             }
@@ -40,6 +47,9 @@ struct SettingsView: View {
             }
             HStack {
                 Button("打开日志") { session.revealLog() }.disabled(session.demo)
+                if let version {
+                    Text(version).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
                 Spacer()
                 if session.access == .authorized {
                     Button(controller.paused ? "继续" : "暂停") {
@@ -114,13 +124,13 @@ struct SettingsView: View {
                 Button("复制详情") {
                     let pasteboard = NSPasteboard.general
                     pasteboard.clearContents()
-                    pasteboard.setString(controller.snapshot.issues.map { "\($0.stage.rawValue)  \($0.path)\n\($0.reason)" }
+                    pasteboard.setString(controller.snapshot.issues.items.map { "\($0.stage.rawValue)  \($0.path)\n\($0.reason)" }
                         .joined(separator: "\n\n"), forType: .string)
                 }.buttonStyle(.link)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 7) {
-                    ForEach(Array(controller.snapshot.issues.enumerated()), id: \.offset) { _, problem in
+                    ForEach(Array(controller.snapshot.issues.items.enumerated()), id: \.offset) { _, problem in
                         Text("\(problem.stage.rawValue) · \(problem.path)\n\(problem.reason)")
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
@@ -160,9 +170,9 @@ struct CleanupLink: View {
         if let notice = controller.cleanupNotice {
             Text(notice).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
-        if controller.snapshot.cleanupCount > 0 {
+        if controller.snapshot.round.cleanupCount > 0 {
             HStack {
-                Label("\(controller.snapshot.cleanupCount) 个旧项目可清理", systemImage: "list.bullet.rectangle")
+                Label("\(controller.snapshot.round.cleanupCount) 个旧项目可清理", systemImage: "list.bullet.rectangle")
                 Spacer()
                 Button("查看…") { session.showCleanup() }.buttonStyle(.link)
             }
@@ -190,7 +200,7 @@ struct CleanupReview: View {
     }
 
     private var canSubmit: Bool {
-        !session.demo && session.access == .authorized && controller.canClean && groups == controller.snapshot.cleanup
+        !session.demo && session.access == .authorized && controller.canClean && groups == controller.snapshot.round.cleanup
     }
 
     private func submit(confirmingEdits: Bool = false) {
@@ -200,7 +210,7 @@ struct CleanupReview: View {
     }
 
     var body: some View {
-        let changed = groups != controller.snapshot.cleanup
+        let changed = groups != controller.snapshot.round.cleanup
         let count = groups.reduce(0) { $0 + $1.old.count }
         let editedCount = groups.reduce(0) { $0 + $1.old.filter(\.edited).count }
         VStack(alignment: .leading, spacing: 14) {

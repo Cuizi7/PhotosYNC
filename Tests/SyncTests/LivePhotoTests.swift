@@ -1,6 +1,44 @@
 import XCTest
+import Photos
 
 final class LivePhotoTests: SyncTestCase {
+    func testBlockedSourcePairAndLibraryReadFailureHaveDistinctDiagnostics() async throws {
+        fake.add("paired.jpg", id: "unreadable", paired: "paired.mov")
+        fake.denied["unreadable"] = [.original]
+        try disk.put("a/one.jpg", "paired.jpg")
+        try disk.put("a/one.mov", "paired.mov")
+        let result = await scan([source, other])
+        XCTAssertTrue(result.issues.contains { $0.stage == .library })
+        XCTAssertTrue(result.issues.contains { $0.stage == .verify && $0.code == .unverified })
+        try assertSourceReasons(result, [["unverified": 1], [:]])
+    }
+
+    private func assertSourceReasons(_ result: RoundResult, _ expected: [[String: Int]]) throws {
+        try SyncLog(folder: disk.root).append(result, round: "review", elapsed: 1)
+        let data = try Data(contentsOf: disk.root.appendingPathComponent("sync.jsonl"))
+        let entry = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let sources = try XCTUnwrap(entry["sources"] as? [[String: Any]])
+        XCTAssertEqual(sources.compactMap { $0["reasons"] as? [String: Int] }, expected)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(disk.root.path))
+    }
+
+    func testRejectedStandaloneMovieCanStillJoinALivePhoto() async throws {
+        try disk.put("a/motion.mov", "paired.mov")
+        fake.result = PhotoKitLibrary.failure(PHPhotosError(.invalidResource))
+        let rejected = await scan()
+        XCTAssertEqual(rejected.issues.map(\.diagnosticKey), ["videoRejected/3302"])
+        try disk.put("a/still.jpg", "paired.jpg")
+        let rejectedPair = await scan()
+        XCTAssertEqual(rejectedPair.targets, 0)
+        XCTAssertEqual(fake.physicalWrites, 2)
+        fake.result = nil
+        let paired = await scan()
+        XCTAssertEqual(paired.targets, 1)
+        XCTAssertEqual(paired.imported, 2)
+        XCTAssertTrue(paired.issues.isEmpty)
+        XCTAssertEqual(fake.writes.last, ["still.jpg", "motion.mov"])
+    }
+
     func testVisualCopiesAreSkippedOnlyAfterSuccessfulPairCreation() async throws {
         try disk.put("a/a.jpg", "paired.jpg")
         let copy = try disk.put("a/z.jpg", "paired.jpg")
@@ -59,7 +97,7 @@ final class LivePhotoTests: SyncTestCase {
                 fake.items[id]?.files[.motion] = different.movie
             }
         }
-        XCTAssertEqual(result.phase, .waiting)
+        XCTAssertEqual(result.phase, .partial)
         XCTAssertTrue(result.issues.contains { $0.stage == .verify })
         XCTAssertTrue(result.cleanup.isEmpty)
         let id = try XCTUnwrap(fake.lastPlaceholder)
@@ -97,7 +135,7 @@ final class LivePhotoTests: SyncTestCase {
         try disk.put("b/motion.mov", "paired.mov")
         fake.playback = false
         let waiting = await scan([source, other])
-        XCTAssertEqual(waiting.phase, .waiting)
+        XCTAssertEqual(waiting.phase, .partial)
         XCTAssertTrue(waiting.cleanup.isEmpty)
         XCTAssertEqual(fake.items.values.filter(\.asset.live).count, 1)
         fake.playback = true
@@ -174,7 +212,7 @@ final class LivePhotoTests: SyncTestCase {
         let files = FileManager.default
         var now: TimeInterval = 0
         let reads = SourceReads(clock: { now })
-        func run(_ minutes: Int) async -> ProgressSnapshot {
+        func run(_ minutes: Int) async -> RoundResult {
             now = TimeInterval(minutes * 60)
             return await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
         }
@@ -188,7 +226,7 @@ final class LivePhotoTests: SyncTestCase {
         }
         for minutes in [0, 30] {
             let failure = await run(minutes)
-            XCTAssertEqual(failure.phase, .waiting)
+            XCTAssertEqual(failure.phase, .partial)
             XCTAssertTrue(files.fileExists(atPath: offline.path))
             try files.moveItem(at: offline, to: sourceURL)
         }
@@ -368,12 +406,77 @@ final class LivePhotoTests: SyncTestCase {
         XCTAssertTrue(result.cleanup.isEmpty)
     }
 
+    func testUnreadableLibraryMotionDuringExactMatchIsNotASourceWriteFailure() async throws {
+        fake.add("paired.jpg", id: "native", paired: "paired.mov")
+        fake.denied["native"] = [.motion]
+        try disk.put("a/input.jpg", "paired.jpg")
+        try disk.put("a/input.mov", "paired.mov")
+        let result = await scan()
+        XCTAssertEqual(result.phase, .partial)
+        XCTAssertTrue(fake.writes.isEmpty)
+        try assertSourceReasons(result, [[:]])
+    }
+
+    func testLibraryLimitVerifyingAVisualCopyDoesNotBelongToTheSourceStill() async throws {
+        fake.add("paired.jpg", id: "native", paired: "paired.mov")
+        fake.motionFailure = MediaError.originalTooLarge
+        let copy = try disk.put("a/copy.jpg", "paired.jpg")
+        try (Data(contentsOf: copy) + Data([0])).write(to: copy)
+        let result = await scan()
+        XCTAssertEqual(result.limited, 1)
+        try assertSourceReasons(result, [[:]])
+    }
+
+    func testAmbiguousLibraryStillsAreNotAProblemWithTheSourceMovie() async throws {
+        for id in ["first", "second"] { fake.add("paired.jpg", id: id) }
+        try disk.put("a/input.mov", "paired.mov")
+        let result = await scan()
+        XCTAssertEqual(result.conflicts, 1)
+        XCTAssertTrue(fake.writes.isEmpty)
+        try assertSourceReasons(result, [[:]])
+    }
+
+    func testLibraryMotionLimitIsNotAttributedToAnImmediateSourceMovie() async throws {
+        fake.add("paired.jpg", id: "existing", paired: "paired.mov")
+        fake.motionFailure = MediaError.originalTooLarge
+        try disk.put("a/input.mov", "paired.mov")
+        let result = await scan()
+        XCTAssertEqual(result.limited, 1)
+        XCTAssertTrue(result.cleanup.isEmpty)
+        try assertSourceReasons(result, [[:]])
+    }
+
+    func testConflictingMoviesBelongToTheirOwnFolderDuringComparison() async throws {
+        fake.add("paired.jpg", id: "existing", paired: "paired.mov")
+        for folder in ["a", "b"] {
+            let still = try disk.put(folder + "/image.jpg", "paired.jpg")
+            try (Data(contentsOf: still) + Data([0])).write(to: still)
+            try disk.put(folder + "/first.mov", "paired.mov")
+        }
+        try disk.put("b/second.mov", "paired.mov")
+        let result = await scan([source, other])
+        XCTAssertEqual(result.conflicts, 1)
+        try assertSourceReasons(result, [[:], ["pairConflict": 1]])
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testLibraryMotionLimitIsNotAttributedToAWaitingSourceMovie() async throws {
+        for id in ["first", "second"] { fake.add("paired.jpg", id: id, paired: "paired.mov") }
+        fake.motionFailure = MediaError.originalTooLarge
+        try disk.put("a/input.mov", "paired.mov")
+        let result = await scan()
+        XCTAssertEqual(result.limited, 1)
+        XCTAssertTrue(result.cleanup.isEmpty)
+        try assertSourceReasons(result, [[:]])
+    }
+
     func testConflictingLoneMovieDoesNotHideIndependentVerifiedCopies() async throws {
         for id in ["first", "second"] { fake.add("paired.jpg", id: id, paired: "paired.mov") }
         let movie = try disk.put("a/other.mov", "paired.mov")
         try (Data(contentsOf: movie) + Data([0])).write(to: movie)
         let result = await scan()
         XCTAssertEqual(result.conflicts, 1)
+        try assertSourceReasons(result, [["pairConflict": 1]])
         XCTAssertEqual(result.cleanupCount, 1)
         XCTAssertTrue(fake.writes.isEmpty)
     }
@@ -649,7 +752,7 @@ final class LivePhotoTests: SyncTestCase {
         fake.items["live"]?.asset.revision = "2"
         fake.motionFailure = MediaError.spaceBusy
         let busy = await scan()
-        XCTAssertEqual(busy.phase, .waiting)
+        XCTAssertEqual(busy.phase, .partial)
         fake.motionFailure = nil
         let recovered = await scan()
         XCTAssertEqual(recovered.cleanupCount, 1)

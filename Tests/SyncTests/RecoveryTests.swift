@@ -1,8 +1,71 @@
 import XCTest
 import SQLite3
 import AppKit
+import Photos
 
 final class RecoveryTests: SyncTestCase {
+    func testRejectedVideoSurvivesRestartAndOnlyBlocksThatFileVersion() async throws {
+        let movie = try disk.put("a/private-clip.mov", "above.mov")
+        fake.result = PhotoKitLibrary.failure(PHPhotosError(.invalidResource))
+        let rejected = await scan()
+        XCTAssertEqual(rejected.issues.map(\.diagnosticKey), ["videoRejected/3302"])
+        XCTAssertEqual(rejected.phase, .partial)
+        XCTAssertNil(rejected.pending)
+        try await restart()
+
+        fake.result = nil
+        try disk.put("a/healthy.jpg")
+        let automatic = await scan()
+        XCTAssertEqual(fake.writes, [["private-clip.mov"], ["healthy.jpg"]])
+        XCTAssertEqual(automatic.issues.map(\.diagnosticKey), ["videoPreviouslyRejected/3302"])
+        XCTAssertTrue(automatic.issues.first?.reason.contains("立即扫描") == true)
+        XCTAssertEqual(automatic.processed, 2)
+        XCTAssertEqual(automatic.imported, 1)
+        XCTAssertEqual(automatic.targets, 1)
+        XCTAssertEqual(automatic.skipped, 0)
+        XCTAssertEqual(automatic.previous, 0)
+        XCTAssertNil(automatic.pending)
+
+        let log = SyncLog(folder: disk.root)
+        try log.append(rejected, round: "first", elapsed: 1, trigger: .start)
+        try log.append(automatic, round: "second", elapsed: 1, trigger: .timer)
+        let text = try String(contentsOf: disk.root.appendingPathComponent("sync.jsonl"), encoding: .utf8)
+        XCTAssertFalse(text.contains("private-clip"))
+        XCTAssertFalse(text.contains(disk.root.path))
+        XCTAssertFalse(text.contains("立即扫描"))
+        let events = try text.split(separator: "\n").map {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }
+        XCTAssertEqual(events.count, 2)
+        for (event, code) in zip(events, ["videoRejected/3302", "videoPreviouslyRejected/3302"]) {
+            XCTAssertEqual(event["reasons"] as? [String: Int], [code: 1])
+            let sources = try XCTUnwrap(event["sources"] as? [[String: Any]])
+            XCTAssertEqual(sources.first?["reasons"] as? [String: Int], [code: 1])
+        }
+
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1000)], ofItemAtPath: movie.path)
+        let changed = await scan()
+        XCTAssertEqual(changed.targets, 1)
+        XCTAssertEqual(changed.phase, .complete)
+        XCTAssertEqual(fake.writes.last, ["private-clip.mov"])
+        XCTAssertEqual(fake.physicalWrites, 3)
+    }
+
+    func testOtherRejectionsAndPhotoFailuresRemainRetryable() async throws {
+        try disk.put("a/photo.jpg")
+        try disk.put("b/movie.mov", "above.mov")
+        fake.result = PhotoKitLibrary.failure(PHPhotosError(.invalidResource))
+        let photo = await scan()
+        XCTAssertEqual(photo.issues.map(\.stage), [.write])
+        fake.result = PhotoKitLibrary.failure(PHPhotosError(.notEnoughSpace))
+        let movie = await scan([other])
+        XCTAssertEqual(movie.issues.map(\.stage), [.write])
+        fake.result = nil
+        let recovered = await scan([source, other])
+        XCTAssertEqual(recovered.targets, 2)
+        XCTAssertEqual(recovered.phase, .complete)
+    }
+
     func testRecoveringAnEarlierSaveDoesNotAddItemsToAnEmptySource() async throws {
         try disk.put("a/video.mov", "above.mov")
         fake.result = .unknown
@@ -74,7 +137,7 @@ final class RecoveryTests: SyncTestCase {
         for item in [nil, "above.mov", "paired.jpg"] {
             if let item { fake.add(item, id: id) }
             let unresolved = await scan()
-            XCTAssertEqual(unresolved.phase, .waiting)
+            XCTAssertEqual(unresolved.headline, "等待 Photos 确认")
             XCTAssertEqual(unresolved.pending, .create)
         }
         fake.add("paired.jpg", id: id, paired: "paired.mov")
@@ -101,6 +164,19 @@ final class RecoveryTests: SyncTestCase {
         XCTAssertLessThanOrEqual(report.processed, report.discovered)
     }
 
+    func testConfirmedWriteWithDelayedLookupKeepsReceiptWithoutWaitingForConfirmation() async throws {
+        try disk.put("a/video.mov", "above.mov")
+        fake.result = .saved("not-visible-yet")
+        let saved = await scan()
+        XCTAssertEqual(saved.headline, "本轮已结束 · 新增 1 项")
+        XCTAssertEqual(saved.activity, "已保存，待下次核对图库")
+        XCTAssertNil(saved.pending)
+        try await restart()
+        let next = await scan()
+        XCTAssertEqual(next.previous, 1)
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
     func testVerificationFailureKeepsSavedCounts() async throws {
         fake.add("paired.mov", id: "old")
         try disk.put("a/part.jpg", "paired.jpg")
@@ -123,6 +199,7 @@ final class RecoveryTests: SyncTestCase {
         fake.didStart = { for await _ in gate.stream {} }
         let timeout = await scan(timeout: .milliseconds(100))
         XCTAssertEqual(timeout.pending, .create)
+        XCTAssertEqual(timeout.headline, "等待 Photos 确认")
         let blocked = await scan()
         XCTAssertEqual(blocked.pending, .create)
         XCTAssertEqual(fake.physicalWrites, 1)
@@ -161,8 +238,8 @@ final class RecoveryTests: SyncTestCase {
             if pass == 1 { try disk.put("offline/new.jpg") }
             if pass == 2 { try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: folder.id) }
             let result = await SyncRound(store: legacy, library: fake, encoder: encoder).run(sources: [folder])
-            XCTAssertEqual(result.sourceStatus(folder.id) != nil, pass != 1)
-            XCTAssertEqual(result.phase, .waiting)
+            XCTAssertEqual(ProgressSnapshot(result).issues.sourceStatus(folder.id) != nil, pass != 1)
+            XCTAssertEqual(result.headline, "等待 Photos 确认")
             XCTAssertEqual(result.pending, .removal)
             XCTAssertTrue(result.activity.contains("人工核实"))
         }
@@ -178,7 +255,7 @@ final class RecoveryTests: SyncTestCase {
         try legacy.setSources([source])
         let state = await SyncRound(store: legacy, library: fake, encoder: encoder).run(sources: [source])
         XCTAssertEqual(state.pending, .removal)
-        XCTAssertEqual(state.phase, .waiting)
+        XCTAssertEqual(state.headline, "等待 Photos 确认")
         XCTAssertTrue(fake.writes.isEmpty)
     }
 

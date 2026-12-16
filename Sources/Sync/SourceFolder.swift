@@ -129,7 +129,7 @@ struct SourceFolder: Codable, Hashable, Identifiable, Sendable {
                 if let folder { page.folders.append(folder) }
                 if let file { page.files.append(file) }
             } catch is CancellationError { throw CancellationError() }
-            catch { page.errors.append(Issue(stage: .read, path: entry.path, error: error)) }
+            catch { page.errors.append(Issue(stage: .read, path: entry.path, error: error, sourceID: id)) }
         }
         return page
     }

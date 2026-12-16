@@ -176,9 +176,10 @@ final class LibraryIndex {
         return (id, issues)
     }
 
-    func refresh(_ catalog: [Asset], report: (ProgressSnapshot) -> Void) async throws {
+    @discardableResult
+    func refresh(_ catalog: [Asset], report: (RoundResult) -> Void) async throws -> RoundResult {
         var pending = [(Asset, [Part])]()
-        var status = ProgressSnapshot()
+        var status = RoundResult()
         status.total = catalog.count
         for asset in catalog {
             try check()
@@ -217,7 +218,7 @@ final class LibraryIndex {
         if !pending.isEmpty { report(status) }
         for (asset, parts) in pending {
             try check()
-            var retry = false, limited = false
+            var failures = [Issue]()
             for part in parts {
                 do {
                     try await analyze(asset, part)
@@ -229,18 +230,15 @@ final class LibraryIndex {
                         unavailable[asset.kind, default: []].insert(asset.resourceSizes[part])
                     }
                     let issue = Issue(stage: .library, path: asset.name.isEmpty ? asset.id : asset.name, error: error)
-                    retry = retry || issue.retryable
-                    limited = limited || issue.limited
                     if part == .original {
                         missing.insert(asset.id)
                         if asset.live && !identified.contains(asset.id) { hasUnknownNative = true }
                         if asset.kind == .video { videos[asset.name, default: []].append(MediaInfo(kind: .video)) }
                     }
-                    if status.issues.count < 100 { status.issues.append(issue) }
+                    failures.append(issue)
                 }
             }
-            if retry { status.retryCount += 1 }
-            if limited { status.limited += 1 }
+            if !failures.isEmpty { status.recordLibraryIssues(failures) }
             status.checked += 1
             report(status)
         }
@@ -279,7 +277,7 @@ final class LibraryIndex {
                 status.addIssues([Issue(stage: .library, path: entry.target.name, error: error)])
             }
         }
-        if !unconfirmed.isEmpty { report(status) }
+        return status
     }
 
     private func restoreHistory(path: String, version: String, id: String, cached: CachedAnalysis) {
