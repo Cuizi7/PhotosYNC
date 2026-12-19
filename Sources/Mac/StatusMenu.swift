@@ -152,7 +152,7 @@ struct SummaryView: View {
             if detailed && round.stage != .library && round.discovered > 0 {
                 Text("已发现 \(round.discovered) · 跳过 \(round.skipped)")
                     .font(.callout).monospacedDigit().foregroundStyle(.secondary)
-                if let exact = round.decisions["原件内容相同"], exact > 0 {
+                if let exact = round.decisions[SkipReason.original.rawValue], exact > 0 {
                     Text("跳过项中有 \(exact) 个原件内容相同").font(.caption).foregroundStyle(.secondary)
                 }
             }

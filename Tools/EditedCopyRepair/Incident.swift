@@ -23,6 +23,7 @@ struct Incident {
         .appendingPathComponent("Library/Application Support/PhotosYNC-v2/records.sqlite")
 
     private static let pinned = [
+        "cache-versions.json": "fa9500a32743105b4bf2ed96802e83d2b8782dddf67a6e572a13d5838107f5c5",
         "system.json": "d9b846b4b118e2518e83993192c826bd57851e4c2854b9964427f8a31d811741",
         "links.json": "ec0acae5771b386d910f845ea26d08e8b07cee709c39fcda6db27c469ebd0ca2",
         "impact.json": "7e5bf8a2274f725a9de408cb6ac470a087d8e229a8450a60562c34cadebf45d2",
@@ -50,6 +51,11 @@ struct Incident {
         try requireRepair(groups.count == 129 && Set(groups.map(\.grp)).count == 129 &&
                           groups.filter { $0.kind == 3 }.count == 128 && groups.filter { $0.kind == 4 }.count == 1 &&
                           links.count == 257 && links.reduce(0) { $0 + $1.bytes } == 637_583_212, "清单范围不符")
+        let historical = try JSONDecoder().decode([String: RepairEntry.CacheVersions].self,
+                                                   from: files["cache-versions.json"]!)
+        let liveCopies = Set(groups.filter { $0.kind == 3 }.map(\.victim))
+        try requireRepair(historical.count == 5 && Set(historical.keys).isSubset(of: liveCopies),
+                          "旧缓存清单与固定范围不符")
         let byGroup = Dictionary(grouping: links, by: \.grp)
         let entries = try groups.map { group -> RepairEntry in
             let rows = byGroup[group.grp] ?? []
@@ -73,11 +79,18 @@ struct Incident {
             guard let keepDate = Double(group.versionA), let copyDate = Double(group.versionB) else {
                 throw StorageError("缺少版本")
             }
+            let cache = historical[group.victim]
+            if let cache {
+                guard let still = UInt64(cache.original, radix: 16), let movie = UInt64(cache.motion, radix: 16),
+                      Double(bitPattern: still) <= copyDate, Double(bitPattern: movie) < copyDate else {
+                    throw StorageError("旧缓存版本必须早于已核对的照片版本")
+                }
+            }
             return try RepairEntry(keep: group.keep, keepVersion: String(keepDate.bitPattern, radix: 16),
                                    copyVersion: String(copyDate.bitPattern, radix: 16),
                                    original: source("original", group.sizeB, group.sha),
                                    motion: live ? source("motion", group.movBytes, group.movSHA) : nil,
-                                   identity: rows.first?.pairing)
+                                   identity: rows.first?.pairing, historicalCache: cache)
         }
         batch = try RepairBatch(entries: entries, digest: Data(sha.finalize()).base64EncodedString())
     }

@@ -39,6 +39,23 @@ final class ExactContentTests: SyncTestCase {
         XCTAssertEqual(retry.targets, 0)
     }
 
+    func testEditedVideoChangingDuringComparisonDefersOnlyThatVideo() async throws {
+        editedVideo()
+        try disk.put("a/renamed.mov", "below.mov")
+        try disk.put("a/unrelated.jpg")
+        fake.onRead = { [weak fake] id, part in
+            if part == .edit { fake?.items[id]?.asset.revision = "new" }
+        }
+        let held = await scan()
+        XCTAssertTrue(held.issues.isEmpty)
+        XCTAssertEqual(held.skipped, 0)
+        XCTAssertEqual(fake.writes, [["unrelated.jpg"]])
+        fake.onRead = nil
+        let next = await scan()
+        XCTAssertEqual(next.decisions["与图库编辑版内容相同"], 1)
+        XCTAssertEqual(next.targets, 0)
+    }
+
     func testEditedVideoWithNoRevisionDoesNotBecomeImportHistory() async throws {
         editedVideo()
         fake.items["edited"]?.asset.revision = nil
@@ -788,6 +805,79 @@ final class ExactContentTests: SyncTestCase {
         let refreshed = await scan()
         XCTAssertTrue(refreshed.cleanup.isEmpty)
         XCTAssertTrue(fake.deletedIDs.isEmpty)
+    }
+
+    func testUpgradeRefreshesBothSidesAndOmitsDisappearedCopies() async throws {
+        for id in ["gone", "changed", "edited"] { fake.add("plain.jpg", id: id) }
+        let winner = try disk.put("a/large.jpg")
+        try (Data(contentsOf: winner) + Data([1])).write(to: winner)
+        let result = await scan { [fake] state in
+            guard state.stage == .completion, let id = fake.lastPlaceholder else { return }
+            fake.items[id]?.asset.revision = "new"
+            fake.items["gone"] = nil
+            fake.items["changed"]?.asset.revision = "new"
+            fake.items["edited"]?.asset.edited = true
+        }
+        XCTAssertEqual(result.targets, 1)
+        XCTAssertTrue(result.issues.isEmpty)
+        XCTAssertEqual(result.cleanup.first?.target.revision, "new")
+        XCTAssertEqual(result.cleanup.flatMap(\.old).map(\.id), ["changed"])
+        XCTAssertEqual(result.cleanup.first?.old.first?.revision, "new")
+        XCTAssertTrue(fake.deletedIDs.isEmpty)
+    }
+
+    func testMissingUpgradeWinnerCannotAuthorizeCleanupFromCache() async throws {
+        fake.add("plain.jpg", id: "old")
+        let winner = try disk.put("a/large.jpg")
+        try (Data(contentsOf: winner) + Data([1])).write(to: winner)
+        let preview = await scan()
+        let id = try XCTUnwrap(preview.cleanup.first?.target.id)
+        let result = await scan { [fake] state in
+            if state.stage == .completion { fake.items[id] = nil }
+        }
+        XCTAssertTrue(result.issues.isEmpty)
+        XCTAssertTrue(result.cleanup.isEmpty)
+        XCTAssertEqual(result.previous, 1)
+        let stale = await clean(preview.cleanup)
+        XCTAssertEqual(stale.retired, 0)
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
+    func testUpgradeChangingDuringReadWaitsForNextRoundWithoutRepeatingWrite() async throws {
+        fake.add("plain.jpg", id: "old")
+        let winner = try disk.put("a/large.jpg")
+        try (Data(contentsOf: winner) + Data([1])).write(to: winner)
+        fake.onRead = { [weak fake] id, _ in
+            guard id == fake?.lastPlaceholder else { return }
+            fake?.items[id]?.asset.revision = "changed during read"
+        }
+        let result = await scan()
+        XCTAssertTrue(result.issues.isEmpty)
+        XCTAssertTrue(result.cleanup.isEmpty)
+        fake.onRead = nil
+        try await restart()
+        let next = await scan()
+        XCTAssertEqual(next.cleanupCount, 1)
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
+    func testUpgradeReportsUnreadableCurrentVersionAndKeepsTheReceipt() async throws {
+        fake.add("plain.jpg", id: "old")
+        let winner = try disk.put("a/large.jpg")
+        try (Data(contentsOf: winner) + Data([1])).write(to: winner)
+        let result = await scan { [fake] state in
+            if state.stage == .completion, let id = fake.lastPlaceholder {
+                fake.items[id]?.asset.revision = "new"
+                fake.denied[id] = [.original]
+            }
+        }
+        XCTAssertEqual(result.issues.map(\.stage), [.replacement])
+        XCTAssertTrue(result.cleanup.isEmpty)
+        fake.denied = [:]
+        let next = await scan()
+        XCTAssertEqual(next.previous, 1)
+        XCTAssertEqual(next.cleanupCount, 1)
+        XCTAssertEqual(fake.physicalWrites, 1)
     }
 
     func testOrdinaryUpgradeRechecksTheSavedTargetEvenWithAnUnchangedCatalog() async throws {

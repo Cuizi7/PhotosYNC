@@ -45,13 +45,10 @@ final class SyncRound {
 
     private var roots = [SourceFolder]()
     private var sourceOrder = [String: Int]()
-    private var heldPairs = Set<String>()
     private lazy var live = LivePhoto(index: index, writer: writer, analyzer: analyzer, sourceOrder: sourceOrder) { [unowned self] in
         try self.skip($0, reason: $1)
     }
     private var progress = RoundResult()
-    private var waiting = [PairGroup]()
-    private var looseEdits = [String: [[Candidate]]]()
 
     func run(sources: [SourceFolder], report: (RoundResult) -> Void = { _ in }) async -> RoundResult {
         report(progress)
@@ -101,11 +98,8 @@ final class SyncRound {
             try check()
             progress.stage = .completion
             report(progress)
-            try await finishLooseEdits(report: report)
-            var result = try await live.finish(waiting, holding: { identity, groups in
-                self.heldPairs.contains(identity) || groups.contains { group in
-                    group.inputs.contains { self.stopped($0.file) }
-                }
+            var result = try await live.finish(stopped: stopped, importSingles: { singles in
+                try await self.importReady(singles, report: report)
             }, onReadFailure: { issue in
                 try await self.recordFailures([issue])
                 report(self.progress)
@@ -204,12 +198,12 @@ final class SyncRound {
                     try await recordFailures(batch.issues)
                     tracks = try await checkVideos(in: batch, scan: scans[slot], slot: slot, report: report)
                     try await consume(batch.jobs, slot: slot, report: report)
-                    if progress.sources[slot].stopped { heldPairs.formUnion(batch.heldIdentities) }
+                    if progress.sources[slot].stopped { live.hold(batch.heldIdentities) }
                 }
                 updateImports()
                 report(progress)
                 if progress.sources[slot].stopped {
-                    heldPairs.formUnion(try scans[slot].pendingIdentities(including: tracks))
+                    live.hold(try scans[slot].pendingIdentities(including: tracks))
                 } else {
                     queue.append((slot, tracks))
                 }
@@ -258,78 +252,17 @@ final class SyncRound {
         var ordinary = [Candidate]()
         for group in jobs {
             try check()
-            if progress.sources[slot].stopped {
-                if let id = group.first?.info.liveID { heldPairs.insert(id) }
-                continue
-            }
-            if let id = group.first?.info.liveID, heldPairs.contains(id) { continue }
+            guard let first = group.first, live.canProcess(first, stopped: progress.sources[slot].stopped) else { continue }
             if group.contains(where: \.needsModel) { index.modelFailed() }
             progress.sources[slot].processed += group.count
-            if let id = group.first?.info.liveID, Set(group.map(\.info.kind)).count == 1,
-               index.editedCandidates(id).contains(where: { asset in
-                   group.contains { item in
-                       let part: Part = item.file.kind == .photo ? .edit : .editMotion
-                       return asset.resourceSizes[part].map { $0 == item.file.byteCount } ?? true
-                   }
-               }) {
-                looseEdits[id, default: []].append(group)
-                continue
+            do {
+                ordinary += try await live.accept(group)
+            } catch {
+                try await handle(error, file: first.file)
+                if stopped(first.file) { live.hold(first.info.liveID) }
             }
-            try await route(group, ordinary: &ordinary)
         }
-
         try await importReady(ordinary, report: report)
-    }
-
-    // Only one unambiguous loose pair can be joined across directories. Route
-    // everything else through the normal single-file or conflict rules.
-    private func finishLooseEdits(report: (RoundResult) -> Void) async throws {
-        for id in looseEdits.keys.sorted() {
-            guard let groups = looseEdits[id], !heldPairs.contains(id) else { continue }
-            let inputs = groups.flatMap { $0 }
-            guard !inputs.contains(where: { stopped($0.file) }) else { continue }
-            let unique = inputs.count == 2 && inputs.first?.file.kind != inputs.last?.file.kind
-            if unique {
-                do {
-                    if try await live.coveredLoosePair(id, inputs) { continue }
-                } catch {
-                    try await handle(error, file: inputs[0].file)
-                    heldPairs.insert(id)
-                    continue
-                }
-            }
-            for group in groups {
-                try check()
-                if heldPairs.contains(id) || inputs.contains(where: { stopped($0.file) }) { break }
-                // A saved first half must be visible to the next directory's resolution.
-                var ordinary = [Candidate]()
-                try await route(group, ordinary: &ordinary)
-                try await importReady(ordinary, report: report)
-            }
-        }
-    }
-
-    private func route(_ group: [Candidate], ordinary: inout [Candidate]) async throws {
-        do {
-            switch try await live.resolve(group) {
-            case .ordinary(let singles):
-                for input in singles {
-                    if index.contains(input) { try skip([input], reason: "原件内容相同") }
-                    else { ordinary.append(input) }
-                }
-            case .resolved: break
-            case .deferUntilEnd:
-                if let id = group.first?.info.liveID { waiting.append(PairGroup(id: id, inputs: group)) }
-            case .blocked:
-                let unknown = index.hasUnknownNative
-                progress.record(Issue(stage: .verify, path: group[0].file.fileKey,
-                    reason: unknown ? "等待核对已有实况照片" : "实况照片的版本或原件存在冲突",
-                    code: unknown ? .unverified : .pairConflict, sourceID: group[0].file.sourceID))
-            }
-        } catch {
-            try await handle(error, file: group[0].file)
-            if group.contains(where: { stopped($0.file) }), let id = group.first?.info.liveID { heldPairs.insert(id) }
-        }
     }
 
     // Index changes are serialized here. Each video needs at most one track
@@ -348,7 +281,7 @@ final class SyncRound {
                       index.isOrdinaryVideo(id) else { return true }
                 try await reads.validate(file)
                 try check()
-                try skip(file, reason: "原件内容相同")
+                try skip(file, reason: .original)
                 progress.sources[slot].processed += 1
             } catch {
                 try SyncInterrupted.propagate(error)
@@ -384,7 +317,14 @@ final class SyncRound {
     }
 
     private func importReady(_ inputs: [Candidate], report: (RoundResult) -> Void) async throws {
-        let ordinary = BatchMatcher.prioritized(inputs)
+        var unmatched = [Candidate]()
+        for input in inputs {
+            try check()
+            guard live.canProcess(input, stopped: stopped(input.file)) else { continue }
+            if index.contains(input) { try skip(input.file, reason: .original) }
+            else { unmatched.append(input) }
+        }
+        let ordinary = BatchMatcher.prioritized(unmatched)
         var batch = BatchMatcher()
         let matches = index.photoMatches(ordinary)
         for (var input, match) in zip(ordinary, matches) {
@@ -392,7 +332,7 @@ final class SyncRound {
             let file = input.file
             // A single half can still have a partner in a later source.
             defer {
-                if let id = input.info.liveID, stopped(file) { heldPairs.insert(id) }
+                if stopped(file) { live.hold(input.info.liveID) }
             }
             if stopped(file) { continue }
             if file.kind == .video {
@@ -433,11 +373,11 @@ final class SyncRound {
                 catch { try await readFailure(error, file: file); continue }
             }
             do {
-                if file.kind == .video, let id = input.analysis.content, try await index.matchesEditedVideo(id) {
+                if file.kind == .video, let id = input.analysis.content, try await index.matchesEdit(.video(id)) {
                     do { try await reads.validate(file) }
                     catch { try await readFailure(error, file: file); continue }
                     try check()
-                    try skip([input], reason: EditedInput.skipReason)
+                    try skip([input], reason: .edited)
                     continue
                 }
                 let resource = Resource(file.url)
@@ -447,6 +387,8 @@ final class SyncRound {
                 let target = try await writer.create(upload, allowed: allowed)
                 try index.register(target, analysis: input.analysis, sourceName: file.name, sourceSize: file.byteCount)
                 batch.register(target, from: input)
+            } catch is StaleAsset {
+                live.hold(input.info.liveID)
             } catch { try await handle(error, file: file) }
         }
     }
@@ -467,13 +409,13 @@ final class SyncRound {
         progress.record(Issue(stage: verify ? .verify : .write, file: file, error: error))
     }
 
-    private func skip(_ group: [Candidate], reason: String) throws {
+    private func skip(_ group: [Candidate], reason: SkipReason) throws {
         for item in group { try skip(item.file, reason: reason) }
     }
 
-    private func skip(_ file: SourceFile, reason: String) throws {
-        try store.record(file, skipped: reason)
+    private func skip(_ file: SourceFile, reason: SkipReason) throws {
+        try store.record(file, skipped: reason.rawValue)
         if let slot = sourceOrder[file.sourceID] { progress.sources[slot].skipped += 1 }
-        progress.decisions[reason, default: 0] += 1
+        progress.decisions[reason.rawValue, default: 0] += 1
     }
 }

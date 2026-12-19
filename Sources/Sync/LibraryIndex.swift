@@ -95,8 +95,7 @@ final class LibraryIndex {
     // motion are expensive, so only stream them for compatible source lengths.
     let exactPhotos = PhotoContentIndex()
     private var movies = VideoOriginals()
-    private var editedVideos = [Int?: [Asset]]()
-    private var editedLives = [String?: [Asset]]()
+    private(set) lazy var edits = EditedOutputs(library: library) { [unowned self] in try self.check() }
     private var signatures = [String: [Part: ContentID]]()
     private var unavailable = [MediaKind: Set<Int?>]()
 
@@ -109,14 +108,34 @@ final class LibraryIndex {
         }
     }
 
-    func signature(_ asset: Asset, _ part: Part) -> ContentID? { signatures[asset.id]?[part] }
+    func signature(_ asset: Asset, _ part: Part) -> ContentID? {
+        guard assets[asset.id] == asset else { return nil }
+        return signatures[asset.id]?[part]
+    }
+
+    // Keep the scan's matching indexes immutable. Only the review uses the
+    // current version, and its evidence must be keyed by that version.
+    func reviewAsset(_ listed: Asset) async throws -> Asset? {
+        try check()
+        let state = try await library.state(of: listed)
+        try check()
+        switch state {
+        case .unchanged: return listed
+        case .changed(let current): return current
+        case .missing: return nil
+        }
+    }
+
+    func requireCurrent(_ asset: Asset) async throws {
+        guard try await reviewAsset(asset) == asset else { throw StaleAsset() }
+    }
 
     func loadContent(_ asset: Asset, _ part: Part) async throws {
         try check()
         let id = try await library.contentID(asset, part: part)
         try check()
-        guard try await library.lookup(asset.id) == asset,
-              asset.resourceSizes[part].map({ $0 == id.byteCount }) ?? true else {
+        try await requireCurrent(asset)
+        guard asset.resourceSizes[part].map({ $0 == id.byteCount }) ?? true else {
             throw SyncProblem("图库原件在核对期间发生变化", code: .unverified)
         }
         try check()
@@ -186,11 +205,6 @@ final class LibraryIndex {
         for asset in catalog {
             try check()
             assets[asset.id] = asset
-            if asset.kind == .video, asset.inUserLibrary, asset.edited, asset.parts.contains(.edit) {
-                let saved = try store.cached(asset.key, part: .edit, version: asset.revision)
-                let size = asset.ambiguousEdit == .edit ? nil : asset.resourceSizes[.edit] ?? saved.content?.byteCount
-                editedVideos[size, default: []].append(asset)
-            }
             var needs = [Part]()
             if asset.parts.contains(.motion) {
                 let part = Part.motion
@@ -249,13 +263,7 @@ final class LibraryIndex {
             status.checked += 1
             report(status)
         }
-        // An edited identifier narrows candidates only. Never make it a native group member.
-        for asset in catalog where asset.live && asset.inUserLibrary && asset.edited &&
-                asset.parts.isSuperset(of: [.edit, .editMotion]) {
-            try check()
-            let edit = try store.cached(asset.key, part: .edit, version: asset.revision)
-            editedLives[asset.ambiguousEdit == .edit ? nil : edit.info?.liveID, default: []].append(asset)
-        }
+        try edits.index(catalog, store: store)
         // Photos can return the first filename used for identical video bytes.
         // Keep the successful source name even when that target is still visible.
         var unconfirmed = [(path: String, stamp: String, target: Asset, part: Part, content: ContentID)]()
@@ -471,35 +479,8 @@ final class LibraryIndex {
         }
     }
 
-    func editedCandidates(_ identity: String) -> [Asset] {
-        (editedLives[identity] ?? []) + (editedLives[nil] ?? [])
-    }
-
-    func matchesEditedLive(_ identity: String, photo: ContentID, motion: ContentID) async throws -> Bool {
-        let matcher = EditedOutputs(library: library, check: check)
-        let input = EditedInput.live(identity: identity, photo: photo, motion: motion)
-        return try await matcher.match(input, among: editedCandidates(identity), read: editedContent) != nil
-    }
-
-    func matchesEditedVideo(_ content: ContentID) async throws -> Bool {
-        let sized = editedVideos[content.byteCount] ?? []
-        let unknown = editedVideos[nil] ?? []
-        let matcher = EditedOutputs(library: library, check: check)
-        let unmeasured = Set(unknown.map(\.id))
-        var measured = Set<String>()
-        defer {
-            if !measured.isEmpty {
-                editedVideos[nil] = unknown.filter { !measured.contains($0.id) }
-            }
-        }
-        return try await matcher.match(.video(content), among: sized + unknown) { asset, part in
-            let id = try await self.editedContent(asset, part)
-            if asset.revision != nil, unmeasured.contains(asset.id) {
-                self.editedVideos[id.byteCount, default: []].append(asset)
-                measured.insert(asset.id)
-            }
-            return id
-        } != nil
+    func matchesEdit(_ input: EditedInput) async throws -> Bool {
+        try await edits.matches(input, read: editedContent)
     }
 
     private func editedContent(_ asset: Asset, _ part: Part) async throws -> ContentID {
@@ -507,9 +488,8 @@ final class LibraryIndex {
         if let content = saved.content { return content }
         try check()
         let content = try await library.contentID(asset, part: part)
-        try check()
-        guard try await library.lookup(asset.id) == asset,
-              asset.resourceSizes[part].map({ $0 == content.byteCount }) ?? true else {
+        try await requireCurrent(asset)
+        guard asset.resourceSizes[part].map({ $0 == content.byteCount }) ?? true else {
             throw SyncProblem("图库编辑版本已变化", code: .unverified)
         }
         try check()

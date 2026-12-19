@@ -66,9 +66,19 @@ struct PhotoMatch {
 
 enum OriginalMatch { case identical, missingEvidence, noMatch }
 
+// Raw values are part of the existing file history and log format.
+enum SkipReason: String {
+    case original = "原件内容相同"
+    case edited = "与图库编辑版内容相同"
+    case visual = "视觉匹配且尺寸覆盖"
+    case sameVideo = "同名视频且无明确冲突"
+    case live = "已有对应实况照片"
+    case removedLive = "已移除的实况照片"
+}
+
 struct BatchMatcher {
     enum Decision {
-        case skip(String)
+        case skip(SkipReason)
         case waitForModel
         case waitForOriginal
         case save(replacing: [String])
@@ -92,16 +102,16 @@ struct BatchMatcher {
 
     func decide(_ input: Candidate, original: OriginalMatch, photo: PhotoMatch,
                 modelAvailable: Bool, sameVideo: Bool) -> Decision {
-        if original == .identical { return .skip("原件内容相同") }
+        if original == .identical { return .skip(.original) }
         if input.file.kind == .video {
-            if sameVideo { return .skip("同名视频且无明确冲突") }
+            if sameVideo { return .skip(.sameVideo) }
             return original == .missingEvidence ? .waitForOriginal : .save(replacing: [])
         }
         if !modelAvailable && (!input.analysis.visualChecked || input.analysis.print != nil) {
             return .waitForModel
         }
         let visual = match(input, library: photo)
-        if visual.duplicate { return .skip("视觉匹配且尺寸覆盖") }
+        if visual.duplicate { return .skip(.visual) }
         return original == .missingEvidence ? .waitForOriginal : .save(replacing: visual.lower)
     }
 

@@ -23,6 +23,7 @@ final class FakeLibrary: PhotoLibrary {
     var reads = [(id: String, part: Part)]()
     var denied = [String: Set<Part>]()
     var playback = true
+    var onPlayback: (() throws -> Void)?
     var sharedIDs: Set<String> = []
     var sharedAlbumCopies: Set<String> = []
     func areSharedAlbumCopies(_ ids: Set<String>) -> Bool { ids.isSubset(of: sharedAlbumCopies) }
@@ -70,11 +71,14 @@ final class FakeLibrary: PhotoLibrary {
     func changeCheck(for ids: Set<String>) -> () throws -> Void {
         let originals = items.filter { ids.contains($0.key) }.mapValues(\.files)
         return { [self] in
-            for (id, files) in originals where items[id]?.files != files { throw SyncProblem("original changed") }
+            for (id, files) in originals where items[id]?.files != files { throw StaleAsset() }
         }
     }
     func lookup(_ id: String) async throws -> Asset? { items[id]?.asset }
-    func playable(_ asset: Asset) async throws -> Bool { playback }
+    func playable(_ asset: Asset) async throws -> Bool {
+        try onPlayback?()
+        return playback
+    }
     func resource(_ asset: Asset, part: Part) async throws -> Resource {
         reads.append((asset.id, part))
         defer { onRead?(asset.id, part) }

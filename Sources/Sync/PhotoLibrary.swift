@@ -4,6 +4,16 @@ struct LibraryUnavailable: LocalizedError {
     let errorDescription: String?
 }
 
+enum AssetState {
+    case unchanged, changed(Asset), missing
+}
+
+// A pinned resource cannot be read using an earlier catalog version.
+// Only background review may defer this result. Submission stays strict.
+struct StaleAsset: LocalizedError {
+    var errorDescription: String? { "图库项目已变化，等待重新核对" }
+}
+
 enum Part: String, Codable { case original, edit, motion, editMotion }
 
 struct Asset: Identifiable, Hashable, Codable {
@@ -255,4 +265,11 @@ protocol PhotoLibrary: AnyObject {
     func canRetire(_ asset: Asset) async throws -> Bool
     func perform(_ change: Change, allowed: @escaping () -> Bool,
                  bind: @escaping (String) throws -> Void, submittedRemoval: @escaping () -> Void) async -> Outcome
+}
+
+extension PhotoLibrary {
+    func state(of expected: Asset) async throws -> AssetState {
+        guard let item = try await lookup(expected.id), item.id == expected.id else { return .missing }
+        return item == expected ? .unchanged : .changed(item)
+    }
 }

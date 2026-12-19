@@ -166,6 +166,51 @@ final class EditedCopyRepairTests: SyncTestCase {
         XCTAssertNil(try store.pending())
     }
 
+    func testOlderMotionCacheRequiresExactPriorVersionAndCurrentPhotosProof() async throws {
+        let original = try await fixture()
+        let live = original.entries[0]
+        let key = Store.Value.text("asset:" + live.copy)
+        try store.execute("UPDATE analysis SET revision='2' WHERE key=? AND representation='original'", [key])
+        let reviewed = RepairEntry(keep: live.keep, keepVersion: live.keepVersion, copyVersion: "2",
+                                   original: live.original, motion: live.motion, identity: live.identity,
+                                   historicalCache: .init(original: "2", motion: "1"))
+        let batch = try RepairBatch(entries: [reviewed, original.entries[1]], digest: "cache-snapshot")
+        do { try await batch.verify(in: fake, removed: false); XCTFail("old cache cannot prove current asset") } catch {}
+        fake.items[live.copy]?.asset.revision = "2"
+        try await batch.verify(in: fake, removed: false)
+        XCTAssertEqual(try batch.state(in: store), .ready)
+        try store.execute("UPDATE analysis SET revision='3' WHERE key=? AND representation='motion'", [key])
+        XCTAssertThrowsError(try batch.begin(in: store))
+        try store.execute("UPDATE analysis SET revision='1' WHERE key=? AND representation='motion'", [key])
+        try batch.begin(in: store)
+        for item in batch.entries { fake.items[item.copy] = nil }
+        try batch.acknowledge(in: store)
+        try await restart()
+        try await batch.finish(in: store, library: fake)
+        XCTAssertEqual(try batch.state(in: store), .completed)
+        try assertNoClaim(batch)
+    }
+
+    func testTwoOldResourcesDoNotProveCurrentMotionOrPermitChangedPairHistory() async throws {
+        let original = try await fixture()
+        let live = original.entries[0]
+        let reviewed = RepairEntry(keep: live.keep, keepVersion: live.keepVersion, copyVersion: "2",
+                                   original: live.original, motion: live.motion, identity: live.identity,
+                                   historicalCache: .init(original: "1", motion: "1"))
+        let batch = try RepairBatch(entries: [reviewed, original.entries[1]], digest: "both-old")
+        fake.items[live.copy]?.asset.revision = "2"
+        XCTAssertEqual(try batch.state(in: store), .ready)
+        try await batch.verify(in: fake, removed: false)
+        fake.items[live.copy]?.files[.motion] = Fixtures.original("paired.mov")
+        do { try await batch.verify(in: fake, removed: false); XCTFail("new motion must be hashed") } catch {}
+        let identity = try XCTUnwrap(live.identity)
+        var record = try XCTUnwrap(store.pair(identity))
+        record.revisions[live.copy] = "3"
+        try store.save(record)
+        XCTAssertThrowsError(try batch.begin(in: store))
+        XCTAssertNil(try store.pending())
+    }
+
     func testStaleNonContentRecordPreventsEvenBeginningRepair() async throws {
         let batch = try await fixture()
         let key = "asset:" + batch.entries[0].copy

@@ -12,6 +12,15 @@ struct RepairEntry {
     let motion: RepairSource?
     let identity: String?
 
+    // These are exact, independently pinned SQLite row versions. Neither value
+    // may be used for PhotoKit lookups, eligibility or content verification.
+    struct CacheVersions: Decodable {
+        let original, motion: String
+    }
+    var historicalCache: CacheVersions?
+    var originalCacheVersion: String { historicalCache?.original ?? copyVersion }
+    var motionCacheVersion: String { historicalCache?.motion ?? copyVersion }
+
     var copy: String { original.target }
     var files: [RepairSource] { [original] + [motion].compactMap { $0 } }
     var input: EditedInput {
@@ -106,7 +115,8 @@ struct RepairBatch {
             var cachedRoles = Set<String>()
             try store.execute("SELECT representation,kind,revision FROM analysis WHERE key=?",
                               [.text("asset:" + entry.copy)]) { row in
-                try requireRepair(row.text(2) == entry.copyVersion, "副本缓存版本有变")
+                let expectedVersion = row.text(0) == "motion" ? entry.motionCacheVersion : entry.originalCacheVersion
+                try requireRepair(row.text(2) == expectedVersion, "副本缓存版本有变")
                 cachedRoles.insert((row.text(0) ?? "") + "/" + (row.text(1) ?? ""))
             }
             let expected: Set<String> = entry.motion == nil ? ["original/content", "original/info"] :
@@ -130,7 +140,8 @@ struct RepairBatch {
                                                 version: entry.keepVersion)
                     try requireRepair(edit.content == file.content && !edit.confirmed, "保留项编辑摘要不符")
                 } else {
-                    let copy = try store.cached("asset:" + entry.copy, part: role, version: entry.copyVersion)
+                    let version = role == .motion ? entry.motionCacheVersion : entry.originalCacheVersion
+                    let copy = try store.cached("asset:" + entry.copy, part: role, version: version)
                     try requireRepair(copy.content == file.content, "副本分析证据有变")
                 }
             }
@@ -142,7 +153,7 @@ struct RepairBatch {
                     guard let record, record.target == entry.copy, record.identity == id, record.status == .complete,
                           record.members.isEmpty, record.covered.isEmpty, record.details?.isEmpty != false,
                           record.candidateIDs?.isEmpty != false, record.protectedIDs?.isEmpty != false,
-                          record.revisions == [entry.copy: entry.copyVersion],
+                          record.revisions == [entry.copy: entry.motionCacheVersion],
                           record.upgrade == nil, record.replacedEdits == nil else { throw StorageError("实况关系有变") }
                 }
             }
@@ -193,10 +204,10 @@ struct RepairBatch {
                 if let id = entry.identity { try store.execute("DELETE FROM pairs WHERE identity=?", [.text(id)]) }
                 let key = Store.Value.text("asset:" + entry.copy)
                 try store.execute("""
-                    DELETE FROM analysis WHERE key=? AND revision=? AND
-                    ((representation='original' AND kind IN ('content','info','vector')) OR
-                     (representation='motion' AND kind='content'))
-                    """, [key, .text(entry.copyVersion)])
+                    DELETE FROM analysis WHERE key=? AND
+                    ((representation='original' AND revision=? AND kind IN ('content','info','vector')) OR
+                     (representation='motion' AND revision=? AND kind='content'))
+                    """, [key, .text(entry.originalCacheVersion), .text(entry.motionCacheVersion)])
                 try store.execute("SELECT 1 FROM analysis WHERE key=?", [key]) { _ in
                     throw StorageError("副本存在其他分析记录")
                 }

@@ -2,6 +2,147 @@ import XCTest
 import Photos
 
 final class LivePhotoTests: SyncTestCase {
+    func testChangedSourceDuringExactLiveMatchIsNotReportedAsSkipped() async throws {
+        fake.add("paired.jpg", id: "target", paired: "paired.mov")
+        fake.add("paired.jpg", id: "old")
+        let still = try disk.put("a/input.jpg", "paired.jpg")
+        try disk.put("a/input.mov", "paired.mov")
+        fake.onPlayback = { [weak fake] in
+            fake?.onPlayback = nil
+            try Data(contentsOf: Fixtures.original("plain.jpg")).write(to: still, options: .atomic)
+        }
+
+        let interrupted = await scan()
+        XCTAssertEqual(interrupted.skipped, 0)
+        XCTAssertEqual(interrupted.issues.map(\.stage), [.read])
+        XCTAssertEqual(interrupted.issues.first?.path, source.root.appendingPathComponent("input.jpg").path)
+        XCTAssertTrue(interrupted.cleanup.isEmpty)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testLiveMatchLosingSourceDefersCleanupUntilRecovery() async throws {
+        fake.add("paired.jpg", id: "target", paired: "paired.mov")
+        fake.add("paired.jpg", id: "old")
+        try disk.put("a/input.jpg", "paired.jpg")
+        try disk.put("a/input.mov", "paired.mov")
+        let root = try XCTUnwrap(source).root
+        let offline = disk.root.appendingPathComponent("gone")
+        fake.onPlayback = { [weak fake] in
+            fake?.onPlayback = nil
+            try FileManager.default.moveItem(at: root, to: offline)
+        }
+
+        let interrupted = await scan()
+        XCTAssertEqual(interrupted.phase, .offline)
+        XCTAssertTrue(interrupted.issues.isEmpty)
+        XCTAssertEqual(interrupted.skipped, 0)
+        XCTAssertTrue(interrupted.cleanup.isEmpty)
+
+        try FileManager.default.moveItem(at: offline, to: root)
+        let recovered = await scan()
+        XCTAssertEqual(recovered.decisions["原件内容相同"], 2)
+        XCTAssertEqual(recovered.cleanup.flatMap(\.old).map(\.id), ["old"])
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testSplitLiveMatchRechecksTheSourceOfEachHalfBeforeSkippingEither() async throws {
+        _ = try editedLive()
+        let pair = try disk.secondPair(in: "a")
+        let movie = other.root.appendingPathComponent("moved.mov")
+        try FileManager.default.moveItem(at: pair.movie, to: movie)
+        fake.onPlayback = { [weak fake] in
+            fake?.onPlayback = nil
+            try Data(contentsOf: Fixtures.original("above.mov")).write(to: movie, options: .atomic)
+        }
+        let result = await scan([source, other])
+        XCTAssertEqual(result.sources.map(\.skipped), [0, 0])
+        XCTAssertEqual(result.issues.map(\.stage), [.read])
+        XCTAssertEqual(result.issues.first?.sourceID, other.id)
+        XCTAssertEqual(result.issues.first?.path, movie.path)
+        XCTAssertTrue(result.cleanup.isEmpty)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testEditedPairRechecksExtraStillWithoutClaimingItAsAnEdit() async throws {
+        let edit = try editedLive()
+        let pair = try disk.secondPair(in: "a")
+        let extra = source.root.appendingPathComponent("smaller.jpg")
+        let bytes = try Data(contentsOf: pair.photo)
+        try bytes.write(to: extra)
+        for photo in [edit.photo, pair.photo] { try (bytes + Data([0])).write(to: photo) }
+        fake.onPlayback = { [weak fake] in
+            fake?.onPlayback = nil
+            try Data(contentsOf: Fixtures.original("plain.jpg")).write(to: extra, options: .atomic)
+        }
+
+        let changed = await scan()
+        XCTAssertEqual(changed.skipped, 0)
+        XCTAssertEqual(changed.issues.map(\.path), [extra.path])
+        XCTAssertTrue(changed.cleanup.isEmpty)
+        XCTAssertTrue(fake.writes.isEmpty)
+
+        try bytes.write(to: extra)
+        let stable = await scan()
+        XCTAssertEqual(stable.decisions["与图库编辑版内容相同"], 2)
+        XCTAssertEqual(stable.decisions["视觉匹配且尺寸覆盖"], 1)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testUnreadableSplitEditDefersOnlyItsOwnCleanup() async throws {
+        let edit = try editedLive()
+        let native = try disk.secondPair(in: "native")
+        try (Data(contentsOf: native.movie) + Data([0])).write(to: native.movie)
+        fake.add("paired.jpg", id: "native", paired: "paired.mov")
+        fake.items["native"]?.files = [.original: native.photo, .motion: native.movie]
+        fake.add("paired.jpg", id: "single")
+        fake.items["single"]?.files[.original] = native.photo
+        fake.denied["old"] = [.editMotion]
+        try FileManager.default.copyItem(at: edit.photo, to: source.root.appendingPathComponent("still.jpg"))
+        try FileManager.default.copyItem(at: edit.movie, to: other.root.appendingPathComponent("move.mov"))
+        try disk.put("b/unrelated.mov", "above.mov")
+
+        let failed = await scan([source, other])
+        XCTAssertEqual(failed.issues.map(\.stage), [.library])
+        XCTAssertTrue(failed.cleanup.isEmpty)
+        XCTAssertEqual(fake.writes, [["unrelated.mov"]])
+
+        fake.denied = [:]
+        let recovered = await scan([source, other])
+        XCTAssertEqual(recovered.decisions["与图库编辑版内容相同"], 2)
+        XCTAssertEqual(recovered.cleanup.flatMap(\.old).map(\.id), ["single"])
+        XCTAssertEqual(recovered.targets, 0)
+    }
+
+    func testRemovedLiveTargetIsNotRecreatedWhenScanningParentAfterRestart() async throws {
+        let child = SourceFolder(try disk.directory("a/backup"))
+        let identity = UUID().uuidString
+        try disk.livePair(in: "a/backup", name: "pair", identifier: identity)
+        fake.playback = false
+        let original = await scan([child])
+        XCTAssertEqual(original.targets, 1)
+        XCTAssertEqual(original.phase, .partial)
+        let target = try XCTUnwrap(fake.lastPlaceholder)
+        let saved = try XCTUnwrap(fake.items.removeValue(forKey: target))
+        fake.playback = true
+        try await restart()
+
+        let rescan = await scan()
+        XCTAssertEqual(rescan.decisions["已移除的实况照片"], 2)
+        XCTAssertEqual(rescan.targets, 0)
+        XCTAssertTrue(rescan.cleanup.isEmpty)
+        XCTAssertTrue(rescan.issues.isEmpty)
+        try await restart()
+        XCTAssertEqual(try store.pair(identity)?.status, .deleted)
+        let previousRoot = await scan([child])
+        XCTAssertEqual(previousRoot.previous, 2)
+        fake.items[target] = saved
+        let restored = await scan()
+        XCTAssertEqual(restored.decisions["原件内容相同"], 2)
+        XCTAssertTrue(restored.issues.isEmpty)
+        XCTAssertTrue(restored.cleanup.isEmpty)
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
     private func editedLive(_ id: String = "old") throws -> (photo: URL, movie: URL) {
         let out = try disk.secondPair(in: "edits/\(id)")
         fake.add("paired.jpg", id: id, paired: "paired.mov")
@@ -93,7 +234,11 @@ final class LivePhotoTests: SyncTestCase {
             if part == .editMotion { fake?.items[id]?.asset.revision = "3" }
         }
         let changed = await scan()
-        XCTAssertFalse(changed.issues.isEmpty)
+        XCTAssertTrue(changed.issues.isEmpty)
+        XCTAssertEqual(changed.skipped, 0)
+        fake.onRead = nil
+        let next = await scan()
+        XCTAssertEqual(next.decisions["与图库编辑版内容相同"], 2)
         XCTAssertEqual(fake.physicalWrites, 0)
     }
 
@@ -304,6 +449,102 @@ final class LivePhotoTests: SyncTestCase {
         let next = await scan()
         XCTAssertEqual(next.phase, .complete)
         XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
+    func testLiveAssembledFromUpdatedSinglesIndexesTheActualOriginals() async throws {
+        fake.add("plain.jpg", id: "anchor")
+        fake.add("paired.jpg", id: "still")
+        fake.add("paired.mov", id: "motion")
+        let still = try disk.put("library/new.jpg", "paired.jpg")
+        let motion = try disk.put("library/new.mov", "paired.mov")
+        for file in [still, motion] { try (Data(contentsOf: file) + Data([1])).write(to: file) }
+        let first = await scan { [fake] state in
+            guard state.stage == .completion else { return }
+            for (id, file) in [("still", still), ("motion", motion)] {
+                fake.items[id]?.files[.original] = file
+                fake.items[id]?.asset.revision = "updated"
+            }
+        }
+        XCTAssertEqual(first.targets, 1)
+        fake.items["still"] = nil
+        fake.items["motion"] = nil
+        for file in [still, motion] {
+            try FileManager.default.copyItem(at: file, to: source.root.appendingPathComponent(file.lastPathComponent))
+        }
+        try await restart()
+        let next = await scan()
+        XCTAssertEqual(next.decisions["原件内容相同"], 2)
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
+    func testLiveReviewLosingOneNativeUsesOnlyTheRemainingMovieEvidence() async throws {
+        for id in ["first", "second"] { fake.add("paired.jpg", id: id, paired: "paired.mov") }
+        fake.add("paired.mov", id: "single")
+        let result = await scan(budget: 1) { [fake] state in
+            if state.stage == .completion { fake.items["second"] = nil }
+        }
+        XCTAssertEqual(result.cleanup.flatMap(\.old).map(\.id), ["single"])
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testNewlyUndatedLiveChangingDuringReviewCannotAuthorizeCleanup() async throws {
+        for id in ["first", "second"] { fake.add("paired.jpg", id: id, paired: "paired.mov") }
+        let different = try disk.secondPair(in: "different")
+        let result = await scan { [fake] state in
+            guard state.stage == .completion else { return }
+            fake.items["first"]?.asset.revision = nil
+            fake.onRead = { [weak fake] id, part in
+                if id == "first", part == .motion {
+                    fake?.items[id]?.files[.original] = different.photo
+                }
+            }
+        }
+        XCTAssertTrue(result.cleanup.isEmpty)
+        XCTAssertTrue(result.issues.isEmpty)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testExistingLiveAndSurvivingSingleUseCurrentRevisionsForReview() async throws {
+        fake.add("paired.jpg", id: "keeper", paired: "paired.mov")
+        for id in ["missing", "remaining"] { fake.add("paired.jpg", id: id) }
+        let result = await scan { [fake] state in
+            if state.stage == .completion {
+                fake.items["keeper"]?.asset.revision = "new-live"
+                fake.items["remaining"]?.asset.revision = "new-still"
+                fake.items["missing"] = nil
+            }
+        }
+        XCTAssertTrue(result.issues.isEmpty)
+        XCTAssertEqual(result.cleanup.first?.target.revision, "new-live")
+        XCTAssertEqual(result.cleanup.flatMap(\.old).map(\.id), ["remaining"])
+        XCTAssertEqual(result.cleanup.first?.old.first?.revision, "new-still")
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testDisappearingLiveKeeperLeavesSinglesAloneWithoutAnIssue() async throws {
+        fake.add("paired.jpg", id: "keeper", paired: "paired.mov")
+        fake.add("paired.jpg", id: "still")
+        fake.add("paired.mov", id: "movie")
+        let first = await scan()
+        XCTAssertEqual(first.cleanupCount, 2)
+        let result = await scan { [fake] state in
+            if state.stage == .completion { fake.items["keeper"] = nil }
+        }
+        XCTAssertTrue(result.issues.isEmpty)
+        XCTAssertTrue(result.cleanup.isEmpty)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testRemovalDuringSourceLiveComparisonDoesNotReimportOrClaimSkip() async throws {
+        fake.add("paired.jpg", id: "keeper", paired: "paired.mov")
+        try disk.put("a/test.jpg", "paired.jpg")
+        try disk.put("a/test.mov", "paired.mov")
+        fake.onPlayback = { [weak fake] in fake?.items["keeper"] = nil }
+        let result = await scan()
+        XCTAssertTrue(result.issues.isEmpty)
+        XCTAssertTrue(result.cleanup.isEmpty)
+        XCTAssertEqual(result.skipped, 0)
+        XCTAssertTrue(fake.writes.isEmpty)
     }
 
     func testNewReviewUsesCurrentVersionButStaleCleanupStillFails() async throws {
@@ -584,7 +825,14 @@ final class LivePhotoTests: SyncTestCase {
             if part == .motion { fake?.items["native"]?.asset.revision = "2" }
         }
         let result = await scan()
-        XCTAssertTrue(result.issues.contains { $0.stage == .verify })
+        XCTAssertTrue(result.issues.isEmpty)
+        XCTAssertEqual(result.skipped, 0)
+        XCTAssertTrue(result.cleanup.isEmpty)
+        fake.onRead = nil
+        let next = await scan()
+        XCTAssertTrue(next.issues.isEmpty)
+        XCTAssertEqual(next.skipped, 1)
+        XCTAssertEqual(next.previous, 1)
         XCTAssertEqual(fake.writes, [["other.mov"]])
     }
 

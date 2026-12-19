@@ -58,7 +58,8 @@ final class PhotoKitLibrary: PhotoLibrary {
 
     private func current(_ expected: Asset) throws -> PHAsset {
         guard let asset = fetch(expected.id), describe(asset) == expected else {
-            throw SyncProblem("图库项目已变化，等待重新核对")
+            try checkAccess()
+            throw StaleAsset()
         }
         return asset
     }
@@ -79,7 +80,7 @@ final class PhotoKitLibrary: PhotoLibrary {
                 guard ids.isDisjoint(with: detail.updatedLocalIdentifiers),
                       ids.isDisjoint(with: detail.insertedLocalIdentifiers),
                       ids.isDisjoint(with: detail.deletedLocalIdentifiers) else {
-                    throw SyncProblem("缺少修改时间的实况照片已变化，请重新核对")
+                    throw StaleAsset()
                 }
             }
         }

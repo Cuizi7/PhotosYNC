@@ -77,9 +77,7 @@ struct LivePhotoVerification {
             fp = value
             detail = PhotoDetail(value, bytes: try verified.photo.byteCount() + verified.video.byteCount(), audio: verified.audio)
         }
-        try index.check()
-        guard try await index.library.lookup(asset.id) == asset else { throw SyncProblem("实况照片已变化，请重新核对") }
-        try index.check()
+        try await index.requireCurrent(asset)
         // Manual cleanup needs the identity of the reviewed version. Never relabel
         // old content hashes or visual results when Photos changes its revision.
         if !submitting, let revision = asset.revision, cached.info == nil {
@@ -90,30 +88,41 @@ struct LivePhotoVerification {
 
     func select(_ id: String, _ catalog: [Asset], _ previous: PairRecord?, visual: Bool,
                 submitting: Bool = false) async throws -> LiveSelection {
-        var natives = catalog
+        // Resolve membership before deciding whether we need visual evidence.
+        // A pending save may change while other members load, so look it up last,
+        // immediately before its own check. It cannot silently drop out.
+        let pending = !submitting && previous?.status == .verify ? previous?.target : nil
+        var natives = [Asset]()
+        for listed in catalog {
+            if submitting || listed.id == pending {
+                natives.append(listed)
+            } else if let current = try await index.reviewAsset(listed) {
+                guard current.live else { throw StaleAsset() }
+                natives.append(current)
+            } else if listed.id == previous?.target {
+                throw StaleAsset()
+            }
+        }
+        guard !natives.isEmpty else { throw StaleAsset() }
         var snapshot = NativeSnapshot(natives, library: index.library)
         var versions = [String: LiveVersion]()
         var best: LiveVersion?
-        for (slot, listed) in catalog.enumerated() where listed.inUserLibrary && !listed.protected {
+        for slot in natives.indices {
             try index.check()
-            var evidence = previous
-            // Photos may revise an import while we scan folders or read other originals.
-            // Only a new review may follow that revision. Cleanup pins the user's selection.
-            if !submitting, previous?.status == .verify, previous?.target == listed.id {
-                let current = try await index.library.lookup(listed.id)
-                try index.check()
-                guard let current, current.id == listed.id, current.live, current.inUserLibrary, !current.protected else {
-                    throw SyncProblem("无法确认已保存的实况照片，等待重新核对", code: .unverified)
-                }
+            let listed = natives[slot]
+            if listed.id == pending {
+                guard let current = try await index.reviewAsset(listed), current.live else { throw StaleAsset() }
                 if current != listed {
                     natives[slot] = current
-                    evidence?.invalidateVerification()
                     let updated = NativeSnapshot(natives, library: index.library)
                     try snapshot.checkChanges()
                     snapshot = updated
                 }
             }
             let asset = natives[slot]
+            guard asset.inUserLibrary && !asset.protected else { continue }
+            var evidence = previous
+            if !submitting, index.assets[asset.id] != asset { evidence?.invalidateVerification() }
             let value = try await version(id, asset, evidence, visual: visual || natives.count > 1,
                                           sole: natives.count == 1, submitting: submitting)
             versions[asset.id] = value
@@ -124,7 +133,11 @@ struct LivePhotoVerification {
             }
             best = value
         }
-        guard let best else { throw SyncProblem("没有可确认的主图库实况照片", code: .unverified) }
+        try snapshot.checkChanges()
+        guard let best else {
+            if !submitting && catalog != natives { throw StaleAsset() }
+            throw SyncProblem("没有可确认的主图库实况照片", code: .unverified)
+        }
         return LiveSelection(natives: natives, snapshot: snapshot, best: best, versions: versions)
     }
 
@@ -173,6 +186,8 @@ struct LivePhotoVerification {
         for item in items {
             do {
                 if try await !eligible(item, replacedEdits: replacedEdits) { result.protected.insert(item.id) }
+            } catch is StaleAsset {
+                result.unavailable.insert(item.id)
             } catch is CancellationError { throw CancellationError() }
             catch let error as LibraryUnavailable { throw error }
             catch let error as StorageError { throw error }
@@ -209,6 +224,7 @@ struct LivePhotoVerification {
             let candidates = Set(ids)
             let old = others.filter { candidates.contains($0.id) && !protected.contains($0.id) }
             if old.count == ids.count {
+                if !old.isEmpty { try await index.requireCurrent(target) }
                 for item in others where item.live && !protected.contains(item.id) && !candidates.contains(item.id) {
                     issues.append(conflict(item))
                 }
@@ -234,6 +250,8 @@ struct LivePhotoVerification {
                     continue
                 }
                 candidates.append(item)
+            } catch is StaleAsset {
+                record.revisions[item.id] = nil
             } catch is CancellationError { throw CancellationError() }
             catch let error as LibraryUnavailable { throw error }
             catch let error as StorageError { throw error }
@@ -242,6 +260,7 @@ struct LivePhotoVerification {
                 issues.append(Issue(stage: .verify, path: item.name, error: error))
             }
         }
+        if !candidates.isEmpty { try await index.requireCurrent(target) }
         try index.check()
         try undated?.check()
         record.details = details

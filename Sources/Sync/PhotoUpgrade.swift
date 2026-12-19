@@ -40,11 +40,10 @@ struct PhotoUpgradeReview {
         defer { withExtendedLifetime(file) {} }
         guard try file.contentID() == expected,
               try await Media.inspect(file.url, kind: .photo).liveID == nil,
-              let fp = try await index.fingerprint(file.url, previous: cached.previous),
-              try await index.library.lookup(item.id) == item else {
+              let fp = try await index.fingerprint(file.url, previous: cached.previous) else {
             throw SyncProblem("替代照片原件已变化，保留旧项目", code: .unverified)
         }
-        try index.check()
+        try await index.requireCurrent(item)
         return fp
     }
 
@@ -58,9 +57,10 @@ struct PhotoUpgradeReview {
     func append(to result: inout CleanupSummary) async throws {
         var groups = [(PhotoQuality, CleanupGroup)]()
         for (id, var upgrade) in try index.store.upgrades() {
-            guard let target = index.assets[id], target.isStandalonePhoto else { continue }
+            guard let listed = index.assets[id] else { continue }
             do {
-                let reread = upgrade.verifiedRevision != target.revision
+                guard let target = try await index.reviewAsset(listed), target.isStandalonePhoto else { continue }
+                let reread = target != listed || upgrade.verifiedRevision != target.revision
                 let winner = try await original(target, expected: upgrade.winner, fresh: reread)
                 if reread {
                     upgrade.verifiedRevision = target.revision
@@ -69,25 +69,31 @@ struct PhotoUpgradeReview {
                 var details = [id: PhotoDetail(winner, bytes: upgrade.winner.byteCount)]
                 var old = [Asset]()
                 for key in upgrade.old.keys.sorted() {
-                    guard let asset = index.assets[key], asset.isStandalonePhoto, key != id,
+                    guard let prior = index.assets[key], key != id,
                           let content = upgrade.old[key] else { continue }
                     do {
-                        guard try await index.library.canRetire(asset) else { continue }
-                        let copy = try await original(asset, expected: content, fresh: false)
+                        guard let asset = try await index.reviewAsset(prior), asset.isStandalonePhoto,
+                              try await index.library.canRetire(asset) else { continue }
+                        let copy = try await original(asset, expected: content, fresh: asset != prior)
                         guard covers(target, winner, asset, copy, upgrade, content) else { continue }
                         old.append(asset)
                         details[key] = PhotoDetail(copy, bytes: content.byteCount)
+                    } catch is StaleAsset {
+                        continue
                     } catch {
-                        if error is CancellationError || error is StorageError || error is LibraryUnavailable { throw error }
-                        result.issues.append(Issue(stage: .replacement, path: asset.name, error: error))
+                        try SyncInterrupted.propagate(error)
+                        result.issues.append(Issue(stage: .replacement, path: prior.name, error: error))
                     }
                 }
                 guard !old.isEmpty else { continue }
+                try await index.requireCurrent(target)
                 let quality = PhotoQuality(winner, edited: target.edited, bytes: upgrade.winner.byteCount)
                 groups.append((quality, CleanupGroup(target: target, old: old, evidence: .photo(upgrade, details: details))))
+            } catch is StaleAsset {
+                continue
             } catch {
-                if error is CancellationError || error is StorageError || error is LibraryUnavailable { throw error }
-                result.issues.append(Issue(stage: .replacement, path: target.name, error: error))
+                try SyncInterrupted.propagate(error)
+                result.issues.append(Issue(stage: .replacement, path: listed.name, error: error))
             }
         }
         // A target may itself have been superseded while the user was away.
