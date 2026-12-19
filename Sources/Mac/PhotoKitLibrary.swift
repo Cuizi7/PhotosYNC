@@ -317,7 +317,7 @@ final class PhotoKitLibrary: PhotoLibrary {
                         let albums = Set(previous.flatMap(self.albums).filter {
                             $0.assetCollectionSubtype == .albumRegular && $0.canPerform(.addContent)
                         })
-                        for source in upload.files { try source.validate() }
+                        try upload.validateSources()
                         try admit()
                         try upload.replacing?.checkCurrent { _ = try self.current($0) }
                         let create = PHAssetCreationRequest.forAsset()
@@ -325,7 +325,7 @@ final class PhotoKitLibrary: PhotoLibrary {
                             throw SyncProblem("未取得新建项目标识")
                         }
                         try bind(placeholder.localIdentifier)
-                        for source in upload.files { try source.validate() }
+                        try upload.validateSources()
                         try upload.replacing?.checkCurrent { _ = try self.current($0) }
                         try admit()
                         attempt.id = placeholder.localIdentifier
@@ -352,7 +352,7 @@ final class PhotoKitLibrary: PhotoLibrary {
                     }
                 } catch { attempt.refused = error }
             } completionHandler: { success, error in
-                if let refusal = attempt.refused { completion.resume(returning: .rejected(refusal.localizedDescription)) }
+                if let refusal = attempt.refused { completion.resume(returning: Outcome(refusal: refusal)) }
                 else if success { completion.resume(returning: .saved(attempt.id)) }
                 else { completion.resume(returning: Self.failure(error)) }
             }

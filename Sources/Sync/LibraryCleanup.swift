@@ -51,6 +51,7 @@ struct LibraryCleanup {
         switch try await writer.submit(change, allowed: index.allowed) {
         case .saved: return requested.reduce(0) { $0 + $1.old.count }
         case .unknown: throw SyncInterrupted.uncertain
+        case .sourceFailure(let issue): throw issue
         case .rejected(let reason, _): throw SyncProblem(reason)
         }
     }

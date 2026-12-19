@@ -4,10 +4,10 @@ import Foundation
 enum PendingWrite: String { case create, removal }
 
 struct Issue: Equatable, Identifiable, LocalizedError {
-    enum Stage: String { case root = "来源离线", stalled = "来源读取", directory = "子目录", read = "读取", write = "保存", library = "图库", verify = "核对实况照片", replacement = "核对替代照片" }
+    enum Stage: String { case access = "来源访问", stalled = "来源读取", directory = "子目录", read = "读取", write = "保存", library = "图库", verify = "核对实况照片", replacement = "核对替代照片" }
     enum Code: String {
-        case other, rootUnavailable, subdirectory, sourceTimeout, sourceBusy, downloadTimeout
-        case fileTimeout, fileBusy, fileBackoff, videoRead
+        case other, sourceAccess, subdirectory, sourceTimeout, sourceBusy, downloadTimeout
+        case fileTimeout, fileBusy, fileBackoff, fileMissing, videoRead
         case memoryLimit, memoryBusy, originalLimit, spaceBusy, invalidMedia, modelUnavailable, pairConflict, unverified, importedFileChanged
         case videoRejected = "videoRejected/3302"
         case videoPreviouslyRejected = "videoPreviouslyRejected/3302"
@@ -20,7 +20,14 @@ struct Issue: Equatable, Identifiable, LocalizedError {
     var sourceID: String?
     var errorDescription: String? { reason }
     var diagnosticKey: String { ([code.rawValue] + systemCodes.map(String.init)).joined(separator: "/") }
-    var isSourceNotice: Bool { stage == .root || stage == .stalled }
+    var isSourceNotice: Bool { stage == .access || stage == .stalled }
+    var needsRootCheck: Bool {
+        guard sourceID != nil, stage == .read || stage == .directory else { return false }
+        switch code {
+        case .fileMissing, .subdirectory, .other, .videoRead, .invalidMedia, .fileTimeout: return true
+        default: return false
+        }
+    }
     var limited: Bool { code == .memoryLimit || code == .originalLimit }
     var retryable: Bool { !limited && code != .pairConflict && code != .importedFileChanged }
     var id: String { stage.rawValue + path }
@@ -32,6 +39,10 @@ extension Issue {
     }
 
     init(stage: Stage, path: String, error: Error, sourceID: String? = nil) {
+        if sourceID != nil, SourceFolder.isMissing(error) {
+            self.init(stage: stage, path: path, reason: error.localizedDescription, code: .fileMissing, sourceID: sourceID)
+            return
+        }
         let failure = error as NSError
         if failure.domain == AVFoundationErrorDomain {
             var codes = [failure.code]
@@ -56,30 +67,15 @@ extension Issue {
 }
 
 struct SourceProgress: Equatable {
-    enum State: String { case checking, reading, finished, offline, stalled, reachable }
+    enum State: String { case checking, reading, finished, offline, stalled, failed, reachable }
     let sourceID: String
     var state = State.checking
+    var stopped: Bool { state == .offline || state == .stalled || state == .failed }
     var discovered = 0
     var processed = 0
     var previous = 0
     var imported = 0
     var skipped = 0
-
-    // A timeout says nothing about whether the root has been unmounted.
-    mutating func stop(_ error: Error) -> Issue {
-        let code: Issue.Code
-        switch error {
-        case let problem as SyncProblem where problem.code == .sourceBusy || problem.code == .sourceTimeout:
-            code = problem.code
-        case let failure as POSIXError where failure.code == .ETIMEDOUT:
-            code = .sourceTimeout
-        default:
-            code = .rootUnavailable
-        }
-        state = code == .rootUnavailable ? .offline : .stalled
-        return Issue(stage: state == .offline ? .root : .stalled, path: sourceID,
-                     reason: error.localizedDescription, code: code, sourceID: sourceID)
-    }
 }
 
 struct RoundResult: Equatable {
@@ -125,11 +121,16 @@ struct RoundResult: Equatable {
             message = "请添加或启用来源目录"
         } else if otherSourcesOffline && sources.allSatisfy({ $0.state == .offline }) {
             phase = .offline
-        } else if retryCount > 0 || !issues.isEmpty {
+        } else if sources.contains(where: { $0.state == .offline }) || retryCount > 0 || !issues.isEmpty {
             phase = .partial
         } else {
             phase = .complete
         }
+    }
+
+    mutating func failSource(at slot: Int, with issue: Issue) {
+        sources[slot].state = issue.stage == .stalled ? .stalled : .failed
+        record(issue)
     }
 
     // Library diagnostics are capped, source diagnostics follow the visible folders.
@@ -170,25 +171,21 @@ struct RoundResult: Equatable {
 }
 
 // A focused scan keeps diagnostics for the folders it did not visit.
-// Only an actual root check can clear a previous offline or stalled notice.
+// Root availability is independent of these diagnostics.
 struct SyncIssues: Equatable {
     private(set) var items: [Issue] = []
-
-    var offlineRoots: [String] {
-        items.compactMap { $0.stage == .root ? $0.sourceID : nil }
-    }
 
     func retaining(_ unscanned: [SourceFolder]) -> [Issue] {
         let ids = Set(unscanned.filter(\.enabled).map(\.id))
         return items.filter { $0.isSourceNotice || $0.sourceID.map(ids.contains) == true }
     }
 
-    mutating func clearNotice(for sourceID: String) {
+    mutating func replaceNotice(for sourceID: String, with issue: Issue?) {
         items.removeAll { $0.isSourceNotice && $0.sourceID == sourceID }
+        if let issue { items.append(issue) }
     }
 
-    mutating func keepEnabled(_ sources: [SourceFolder]) {
-        let ids = Set(sources.filter(\.enabled).map(\.id))
+    mutating func keepEnabled(_ ids: Set<String>) {
         items.removeAll { $0.sourceID.map(ids.contains) == false }
     }
 }
@@ -199,10 +196,16 @@ struct ProgressSnapshot: Equatable {
     var issues: SyncIssues
     var limited: Int { round.limitedCount(in: issues.items) }
     var conflicts: Int { issues.items.filter { $0.code == .pairConflict }.count }
-    var recoveryRoots: [String] { round.pending == nil ? issues.offlineRoots : [] }
+    private(set) var offlineRoots: Set<String>
+    var recoveryRoots: Set<String> { round.pending == nil ? offlineRoots : [] }
 
-    init(_ round: RoundResult = RoundResult(), retaining previous: [Issue] = []) {
+    init(_ round: RoundResult = RoundResult(), retaining previous: [Issue] = [], offline: Set<String> = []) {
         self.round = round
+        offlineRoots = offline
+        for source in round.sources where source.state != .checking {
+            if source.state == .offline { offlineRoots.insert(source.sourceID) }
+            else { offlineRoots.remove(source.sourceID) }
+        }
         guard !previous.isEmpty else {
             issues = SyncIssues(items: round.issues)
             return
@@ -210,5 +213,17 @@ struct ProgressSnapshot: Equatable {
         let checked = Set(round.sources.filter { $0.state != .checking }.map(\.sourceID))
         let retained = previous.filter { !$0.isSourceNotice || $0.sourceID.map(checked.contains) != true }
         issues = SyncIssues(items: round.issues + retained)
+    }
+
+    mutating func keepEnabled(_ sources: [SourceFolder]) {
+        let ids = Set(sources.filter(\.enabled).map(\.id))
+        offlineRoots.formIntersection(ids)
+        issues.keepEnabled(ids)
+    }
+
+    mutating func endOffline(_ id: String, problem: Issue? = nil) {
+        offlineRoots.remove(id)
+        issues.replaceNotice(for: id, with: problem)
+        if round.phase == .offline { round.phase = .partial }
     }
 }

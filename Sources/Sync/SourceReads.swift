@@ -8,8 +8,9 @@ final class SourceReads: @unchecked Sendable {
     private struct Failure {
         let operation: Operation
         let stamp: String?
-        let retry: TimeInterval
-        let delay: TimeInterval
+        let retry: ContinuousClock.Instant
+        let delay: Duration
+        let missing: Bool
     }
 
     private struct Activity {
@@ -20,24 +21,30 @@ final class SourceReads: @unchecked Sendable {
 
     private let lock = NSLock()
     private var activity = [String: Activity]()
-    private var failures = [String: Failure]()
-    private let clock: () -> TimeInterval
+    // Attribute reads can fail on an unmounted volume while the same file
+    // already has a content retry deadline. Keep that deadline until the probe.
+    private var failures = [String: (current: Failure, prior: Failure?)]()
+    // Sleep advances the retry deadline, but does not count as a stalled read.
+    private let awakeNow: () -> TimeInterval
+    private let retryNow: () -> ContinuousClock.Instant
     let openImage: (SourceFile, @escaping () -> Void) throws -> Resource
 
-    init(clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+    init(awakeNow: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         retryNow: @escaping () -> ContinuousClock.Instant = { .now },
          openImage: @escaping (SourceFile, @escaping () -> Void) throws -> Resource = SourceReads.openSourceImage) {
-        self.clock = clock
+        self.awakeNow = awakeNow
+        self.retryNow = retryNow
         self.openImage = openImage
     }
 
     private func progressed(_ key: String) {
-        lock.withLock { if activity[key] != nil { activity[key] = Activity(since: clock()) } }
+        lock.withLock { if activity[key] != nil { activity[key] = Activity(since: awakeNow()) } }
     }
 
     // AVFoundation reports no progress until the precise scan returns its first track.
     func beginPreciseTiming(_ file: SourceFile) {
         lock.withLock {
-            if activity[file.fileKey] != nil { activity[file.fileKey] = Activity(since: clock(), limit: 120) }
+            if activity[file.fileKey] != nil { activity[file.fileKey] = Activity(since: awakeNow(), limit: 120) }
         }
     }
 
@@ -79,12 +86,12 @@ final class SourceReads: @unchecked Sendable {
     // An attribute lookup has no version and never settles a content failure.
     private func attempt<T>(_ purpose: Operation, root: String, key: String, stamp: String?,
                             operation: @escaping () async throws -> T) async throws -> T {
-        let prior = lock.withLock { failures[key] }
-        let now = clock()
+        let prior = lock.withLock { failures[key]?.current }
+        let now = retryNow()
         // Checking a cached digest's file version does not retry a failed parser.
         let validatingDigest = purpose == .validation && prior?.operation == .metadata
         if let prior, prior.stamp == stamp, prior.retry > now, !validatingDigest {
-            let minutes = Int(ceil((prior.retry - now) / 60))
+            let minutes = Int(ceil((prior.retry - now) / .seconds(60)))
             let hint = stamp == nil ? "暂时无法读取文件属性" : "文件读取失败"
             let change = stamp == nil ? "" : "，文件变化后可提前重试"
             throw SyncProblem("\(hint)，约 \(minutes) 分钟后可重试\(change)", code: .fileBackoff)
@@ -96,14 +103,25 @@ final class SourceReads: @unchecked Sendable {
             }
             return value
         } catch is CancellationError { throw CancellationError() }
+        catch let issue as Issue where issue.sourceID == nil { throw issue }
         catch let error as MediaError where error != .invalid { throw error }
         catch let error as SyncProblem where error.code == .sourceBusy || error.code == .fileBusy { throw error }
         catch {
-            let delay: TimeInterval
-            if let prior, prior.stamp == stamp { delay = min(prior.delay * 2, 4 * 3600) }
-            else { delay = 1800 }
-            lock.withLock { failures[key] = Failure(operation: purpose, stamp: stamp, retry: clock() + delay, delay: delay) }
+            let delay: Duration
+            if let prior, prior.stamp == stamp { delay = min(prior.delay * 2, .seconds(4 * 3600)) }
+            else { delay = .seconds(1800) }
+            let failure = Failure(operation: purpose, stamp: stamp, retry: retryNow() + delay, delay: delay,
+                                  missing: SourceFolder.isMissing(error))
+            lock.withLock { failures[key] = (failure, failure.missing ? prior : nil) }
             throw error
+        }
+    }
+
+    // Only a fresh missing-file error followed by a confirmed missing root qualifies.
+    func discardDisconnectedRead(_ path: String) {
+        lock.withLock {
+            guard let attempt = failures[path], attempt.current.missing else { return }
+            failures[path] = attempt.prior.map { ($0, nil) }
         }
     }
 
@@ -111,7 +129,7 @@ final class SourceReads: @unchecked Sendable {
         try lock.withLock {
             guard activity[root] == nil else { throw SyncProblem("等待上次目录读取结束", code: .sourceBusy) }
             guard activity[key] == nil else { throw SyncProblem("等待上次文件读取结束", code: .fileBusy) }
-            let now = clock()
+            let now = awakeNow()
             if activity.count >= 4 {
                 guard activity.values.contains(where: { !$0.overdue(at: now) }) else {
                     throw SyncProblem("等待仍未返回的读取结束", code: .sourceBusy)
@@ -139,7 +157,7 @@ final class SourceReads: @unchecked Sendable {
             while !Task.isCancelled {
                 try await Task.sleep(for: .milliseconds(250))
                 let limit = lock.withLock { () -> TimeInterval? in
-                    guard let read = activity[key], read.overdue(at: clock()) else { return nil }
+                    guard let read = activity[key], read.overdue(at: awakeNow()) else { return nil }
                     return read.limit
                 }
                 if let limit {

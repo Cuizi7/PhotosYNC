@@ -84,6 +84,35 @@ final class RoundTests: SyncTestCase {
         return url
     }
 
+    func testMissingSourceIsAStateAndDoesNotCreateDiagnostics() async throws {
+        let missing = SourceFolder(disk.root.appendingPathComponent("not-mounted/share"))
+        let result = await scan([missing])
+        XCTAssertEqual(result.phase, .offline)
+        XCTAssertEqual(result.sources.map(\.state), [.offline])
+        XCTAssertTrue(result.issues.isEmpty)
+        XCTAssertEqual(ProgressSnapshot(result).recoveryRoots, [missing.id])
+        try SyncLog(folder: disk.root).append(result, round: "offline", elapsed: 1)
+        let data = try Data(contentsOf: disk.root.appendingPathComponent("sync.jsonl"))
+        let log = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let rows = try XCTUnwrap(log["sources"] as? [[String: Any]])
+        XCTAssertEqual(rows.first?["state"] as? String, "offline")
+        XCTAssertEqual(rows.first?["reasons"] as? [String: Int], [:])
+        XCTAssertEqual(log["errors"] as? [String: Int], [:])
+        XCTAssertEqual(log["reasons"] as? [String: Int], [:])
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(missing.id))
+    }
+
+    func testDeniedSourceIsAnIssueAndMissingSiblingIsNot() async throws {
+        let result = await SyncRound(store: store, library: fake, encoder: encoder, listing: { folder, _ in
+            if folder.id == self.source.id { throw POSIXError(.EACCES) }
+            throw CocoaError(.fileReadNoSuchFile)
+        }).run(sources: [source, other])
+        XCTAssertEqual(result.phase, .partial)
+        XCTAssertEqual(result.issues.map(\.sourceID), [source.id])
+        XCTAssertEqual(ProgressSnapshot(result).recoveryRoots, [other.id])
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
     func testRootLossChildFailureAndBadFileAreReportedSeparately() async throws {
         for i in 0..<12 {
             _ = try distinctMovie("a/alpha-\(i).mov", marker: UInt8(i))
@@ -98,7 +127,7 @@ final class RoundTests: SyncTestCase {
         })
         let result = await run.run(sources: [source, other, offline])
         XCTAssertEqual(result.imported, 24)
-        XCTAssertEqual(Set(result.issues.map(\.stage)), [.root, .directory, .read])
+        XCTAssertEqual(Set(result.issues.map(\.stage)), [.directory, .read])
         XCTAssertEqual(result.sources.map(\.state), [.finished, .finished, .offline])
         XCTAssertEqual(result.processed, result.discovered)
         XCTAssertEqual(result.phase, .partial)
@@ -120,7 +149,7 @@ final class RoundTests: SyncTestCase {
         let file = try SourceFile(folder: source, url: url, kind: .video)
         let lock = NSLock()
         var seconds = 0.0
-        let reads = SourceReads(clock: { lock.withLock { seconds } })
+        let reads = SourceReads(awakeNow: { lock.withLock { seconds } })
         try await reads.perform(file, for: .metadata) { progress in
             lock.withLock { seconds += 1 }
             reads.beginPreciseTiming(file)
@@ -146,7 +175,7 @@ final class RoundTests: SyncTestCase {
         let file = try SourceFile(folder: source, url: url, kind: .video)
         let lock = NSLock()
         var seconds = 0.0
-        let reads = SourceReads(clock: { lock.withLock { seconds } })
+        let reads = SourceReads(awakeNow: { lock.withLock { seconds } })
         do {
             try await reads.perform(file, for: .metadata) { _ in
                 reads.beginPreciseTiming(file)
@@ -165,7 +194,7 @@ final class RoundTests: SyncTestCase {
         let file = try SourceFile(folder: source, url: url, kind: .video)
         let lock = NSLock()
         var seconds = 0.0
-        let reads = SourceReads(clock: { lock.withLock { seconds } })
+        let reads = SourceReads(awakeNow: { lock.withLock { seconds } })
         let gate = AsyncStream<Void>.makeStream()
         defer { gate.continuation.finish() }
         let ended = expectation(description: "physical read returned")
@@ -203,23 +232,23 @@ final class RoundTests: SyncTestCase {
 
     func testUnchangedReadFailureBacksOffAndAReplacementCanRunImmediately() async throws {
         let path = try disk.put("a/damaged.jpg", "corrupt.heic")
-        var now: TimeInterval = 0
-        let reads = SourceReads(clock: { now })
+        var now = ContinuousClock.now
+        let reads = SourceReads(retryNow: { now })
         func run() async -> RoundResult {
             await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
         }
         let broken = await run()
         XCTAssertEqual(broken.issues.first?.code, .invalidMedia)
-        now += 60
+        now += .seconds(60)
         try disk.put("a/still-healthy.mov", "above.mov")
         let deferred = await run()
         XCTAssertEqual(deferred.issues.first?.code, .fileBackoff)
         XCTAssertEqual(deferred.imported, 1)
         XCTAssertEqual(deferred.sources.first?.state, .finished)
-        now += 1800
+        now += .seconds(1800)
         let retry = await run()
         XCTAssertEqual(retry.issues.first?.code, .invalidMedia)
-        now += 1800
+        now += .seconds(1800)
         let longer = await run()
         XCTAssertEqual(longer.issues.first?.code, .fileBackoff)
         try Data(contentsOf: Fixtures.original("plain.jpg")).write(to: path, options: .atomic)
@@ -229,16 +258,73 @@ final class RoundTests: SyncTestCase {
         XCTAssertEqual(fake.physicalWrites, 2)
     }
 
-    func testStalledFileCannotStopItsSiblingOrRestartWhileStillOpen() async throws {
+    func testOutageDuringEnumerationPreservesTheSameFilesEarlierRetryDeadline() async throws {
+        try disk.put("a/broken.jpg", "corrupt.heic")
+        var now = ContinuousClock.now
+        let reads = SourceReads(retryNow: { now })
+        func run() async -> RoundResult {
+            await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
+        }
+        let initial = await run()
+        XCTAssertEqual(initial.issues.map(\.code), [.invalidMedia])
+
+        now += .seconds(60)
+        let offline = disk.root.appendingPathComponent("gone")
+        let interrupted = await SyncRound(store: store, library: fake, encoder: encoder, reads: reads,
+                                          readEntries: { folder, entries, reads in
+            try FileManager.default.moveItem(at: folder.root, to: offline)
+            return try await folder.describeEntries(entries, reads: reads)
+        }).run(sources: [source])
+        XCTAssertEqual(interrupted.phase, .offline)
+        XCTAssertTrue(interrupted.issues.isEmpty)
+        try FileManager.default.moveItem(at: offline, to: source.root)
+        now += .seconds(240)
+        let early = await run()
+        XCTAssertEqual(early.issues.map(\.code), [.fileBackoff])
+        now += .seconds(1500)
+        let due = await run()
+        XCTAssertEqual(due.issues.map(\.code), [.invalidMedia])
+    }
+
+    func testRetryDeadlineIncludesSleepButReadTimeoutDoesNot() async throws {
+        try disk.put("a/broken.jpg", "corrupt.heic")
+        var elapsed = ContinuousClock.now
+        let reads = SourceReads(awakeNow: { 0 }, retryNow: { elapsed })
+        func scanIssue() async -> Issue.Code? {
+            let result = await SyncRound(store: store, library: fake, encoder: encoder, reads: reads)
+                .run(sources: [source])
+            return result.issues.first?.code
+        }
+        let initial = await scanIssue()
+        XCTAssertEqual(initial, .invalidMedia)
+        for minutes in [30, 60, 120, 240, 240] {
+            elapsed += .seconds(minutes * 60 - 1)
+            let before = await scanIssue()
+            XCTAssertEqual(before, .fileBackoff)
+            elapsed += .seconds(1)
+            let due = await scanIssue()
+            XCTAssertEqual(due, .invalidMedia)
+        }
+
+        let file = try SourceFile(folder: source, url: disk.put("a/awake.jpg"), kind: .photo)
+        try await reads.perform(file, for: .content) { _ in
+            elapsed += .seconds(3600)
+            try await Task.sleep(for: .milliseconds(400))
+        }
+    }
+
+    func testExpiredRetryCannotOverlapAnOutstandingRead() async throws {
         try disk.put("a/plain.jpg")
         try disk.put("a/second.heic", "paired.heic")
         let lock = NSLock()
         var seconds = 0.0
+        var elapsed = ContinuousClock.now
         var blocked: String?
         let gate = DispatchSemaphore(value: 0)
         let returned = expectation(description: "old physical read returned")
         defer { gate.signal() }
-        let reads = SourceReads(clock: { lock.withLock { seconds } }, openImage: { file, _ in
+        let reads = SourceReads(awakeNow: { lock.withLock { seconds } },
+                                retryNow: { lock.withLock { elapsed } }, openImage: { file, _ in
             if lock.withLock({ blocked == nil }) {
                 lock.withLock { blocked = file.name; seconds += 31 }
                 if gate.wait(timeout: .now() + 5) == .timedOut { XCTFail("healthy sibling was blocked") }
@@ -257,7 +343,7 @@ final class RoundTests: SyncTestCase {
         XCTAssertEqual(first.issues.map(\.stage), [.read])
         XCTAssertEqual(first.issues.first?.code, .fileTimeout)
         XCTAssertEqual(first.imported, 1)
-        lock.withLock { seconds += 3600 }
+        lock.withLock { elapsed += .seconds(3600) }
         let repeated = await run()
         XCTAssertEqual(repeated.issues.first?.code, .fileBusy)
         XCTAssertEqual(fake.physicalWrites, 1)
@@ -274,7 +360,7 @@ final class RoundTests: SyncTestCase {
         let lock = NSLock()
         var seconds = 0.0
         var temporary: URL?
-        let reads = SourceReads(clock: { lock.withLock { seconds } }, openImage: { file, progress in
+        let reads = SourceReads(awakeNow: { lock.withLock { seconds } }, openImage: { file, progress in
             let input = try SourceReads.copyImage(file) {
                 lock.withLock { seconds += 12 }
                 progress()
@@ -325,7 +411,7 @@ final class RoundTests: SyncTestCase {
         var now = 0.0
         let gate = DispatchSemaphore(value: 0)
         defer { gate.signal() }
-        let reads = SourceReads(clock: { lock.withLock { now } }, openImage: { file, _ in
+        let reads = SourceReads(awakeNow: { lock.withLock { now } }, openImage: { file, _ in
             if file.name == "later.jpg" {
                 lock.withLock { now += 31 }
                 if gate.wait(timeout: .now() + 8) == .timedOut { XCTFail("stalled file blocked the scan") }
@@ -345,7 +431,7 @@ final class RoundTests: SyncTestCase {
         var seconds: TimeInterval = 0
         let release = DispatchSemaphore(value: 0)
         defer { release.signal() }
-        let reads = SourceReads(clock: { lock.withLock { seconds } }, openImage: { file, _ in
+        let reads = SourceReads(awakeNow: { lock.withLock { seconds } }, openImage: { file, _ in
             lock.withLock { seconds += 31 }
             if release.wait(timeout: .now() + 10) == .timedOut { XCTFail("Healthy roots stalled") }
             return Resource(file.url)
@@ -379,8 +465,8 @@ final class RoundTests: SyncTestCase {
         let fm = FileManager.default
         defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path) }
         try fm.setAttributes([.posixPermissions: 0o400], ofItemAtPath: parent.path)
-        var now: TimeInterval = 0
-        let reads = SourceReads(clock: { now })
+        var now = ContinuousClock.now
+        let reads = SourceReads(retryNow: { now })
         func run() async -> RoundResult {
             await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
         }
@@ -389,11 +475,11 @@ final class RoundTests: SyncTestCase {
         XCTAssertEqual(partial.sources.first?.state, .finished)
         XCTAssertEqual(fake.writes, [["healthy.mov"]])
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
-        now += 60
+        now += .seconds(60)
         let deferred = await run()
         XCTAssertEqual(deferred.issues.map(\.code), [.fileBackoff])
         XCTAssertEqual(deferred.imported, 0)
-        now += 1740
+        now += .seconds(1740)
         let retried = await run()
         XCTAssertEqual(retried.phase, .complete)
         XCTAssertEqual(fake.writes, [["healthy.mov"], ["delayed.mov"]])

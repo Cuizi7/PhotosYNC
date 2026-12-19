@@ -197,6 +197,14 @@ struct Import {
     var replacing: NativeSnapshot?
     var upgrade: PhotoUpgrade?
     var replacedEdits: [String]?
+
+    // PhotoKit repeats this check inside the change block, including after binding.
+    func validateSources() throws {
+        for file in files {
+            do { try file.validate() }
+            catch { throw Issue(stage: .read, file: file, error: error) }
+        }
+    }
 }
 
 // Only valid for a single review or submission. Missing dates never become reusable versions.
@@ -224,7 +232,13 @@ enum Change {
 enum Outcome: Equatable {
     case saved(String?)
     case rejected(String, photosCode: Int? = nil)
+    case sourceFailure(Issue)
     case unknown
+
+    init(refusal: Error) {
+        if let issue = refusal as? Issue, issue.stage == .read { self = .sourceFailure(issue) }
+        else { self = .rejected(refusal.localizedDescription) }
+    }
 }
 
 protocol PhotoLibrary: AnyObject {

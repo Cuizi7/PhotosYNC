@@ -33,11 +33,11 @@ extension RoundResult {
     }
 }
 
-extension SyncIssues {
+extension ProgressSnapshot {
     func sourceStatus(_ sourceID: String) -> String? {
-        let related = items.filter { $0.sourceID == sourceID }
-        if let stalled = related.first(where: { $0.stage == .stalled }) { return stalled.reason }
-        if related.contains(where: { $0.stage == .root }) { return "来源目录不可用，等待恢复" }
+        if offlineRoots.contains(sourceID) { return "离线，等待恢复" }
+        let related = issues.items.filter { $0.sourceID == sourceID }
+        if let notice = related.first(where: \.isSourceNotice) { return notice.reason }
         if related.contains(where: { $0.stage == .directory }) { return "部分子目录不可用" }
         let files = Set(related.filter { $0.stage == .read || $0.stage == .write || $0.stage == .verify }.map(\.path))
         return files.isEmpty ? nil : "\(files.count) 项文件问题"
@@ -174,13 +174,14 @@ struct SourceLabel: View {
     }
 
     var body: some View {
-        let issue = folder.enabled ? state.issues.sourceStatus(folder.id) : nil
+        let status = folder.enabled ? state.sourceStatus(folder.id) : nil
+        let warning = status != nil && !state.offlineRoots.contains(folder.id)
         HStack(spacing: 10) {
-            Image(systemName: issue == nil ? "folder.fill" : "exclamationmark.triangle.fill")
-                .foregroundStyle(issue == nil ? Color.accentColor : Color.orange).frame(width: 18)
+            Image(systemName: warning ? "exclamationmark.triangle.fill" : "folder.fill")
+                .foregroundStyle(warning ? Color.orange : Color.accentColor).frame(width: 18)
             VStack(alignment: .leading, spacing: 3) {
                 Text(folder.id).lineLimit(1).truncationMode(.middle).help(folder.id)
-                if let subtitle = issue ?? progress {
+                if let subtitle = status ?? progress {
                     Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if !folder.enabled { Text("已停用").font(.caption).foregroundStyle(.secondary) }

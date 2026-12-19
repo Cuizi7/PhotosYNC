@@ -1,6 +1,22 @@
 import XCTest
 
 final class SourceFolderTests: XCTestCase {
+    func testProbeDistinguishesMissingFromInvalidRootAndCanRecover() async throws {
+        let disk = try FixtureDirectory()
+        let folder = SourceFolder(disk.root.appendingPathComponent("volume/photos", isDirectory: true))
+        let reads = SourceReads()
+        guard case .offline = try await folder.probe(using: reads) else { return XCTFail("missing volume") }
+        _ = try disk.directory("volume/photos")
+        guard case .ready = try await folder.probe(using: reads) else { return XCTFail("readable root") }
+
+        let file = SourceFolder(try disk.put("image.jpg"))
+        guard case .failed(let issue) = try await file.probe(using: reads) else {
+            return XCTFail("A regular file is not a missing volume")
+        }
+        XCTAssertEqual(issue.sourceID, file.id)
+        XCTAssertEqual(issue.stage, .access)
+    }
+
     func testReadOnlyTree() async throws {
         let disk = try FixtureDirectory()
         let root = try disk.directory("src")

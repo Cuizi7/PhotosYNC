@@ -6,6 +6,7 @@ struct FolderBatch {
     var skipped = 0
     var previous = 0
     var issues = [Issue]()
+    var heldIdentities = Set<String>()
     var videos = [SourceFile]()
     var unreadableMovies = [(file: SourceFile, issue: Issue)]()
     var jobs = [[Candidate]]()
@@ -22,10 +23,20 @@ final class SourceScan {
     private var folders: [URL]
     private var rootEntries: [URL]?
     private var files = ArraySlice<SourceFile>()
-    private var needsRootCheck = false
     private var pairs = [String: [Candidate]]()
     private var held = Set<String>()
     private var ready = [[Candidate]]()
+
+    // Only an interrupted scan needs to look up the last known identity of
+    // enumerated files whose metadata has not yet been read this round.
+    func pendingIdentities(including videos: [SourceFile]) throws -> Set<String> {
+        for file in videos { try noteFailure(file) }
+        for file in files {
+            try check()
+            try noteFailure(file)
+        }
+        return held.union(pairs.keys).union(ready.compactMap { $0.first?.info.liveID })
+    }
 
     init(_ folder: SourceFolder, round: SyncRound) {
         self.folder = folder
@@ -40,10 +51,6 @@ final class SourceScan {
 
     func next(inspecting videos: [SourceFile]) async throws -> FolderBatch? {
         try check()
-        if needsRootCheck {
-            try await reads.perform(folder.id) { [folder] in try folder.checkReadable() }
-            needsRootCheck = false
-        }
         let directoryDone = files.isEmpty && videos.isEmpty && pairs.isEmpty && held.isEmpty
         guard !folders.isEmpty || !directoryDone || !ready.isEmpty else { return nil }
         var batch = FolderBatch()
@@ -70,6 +77,8 @@ final class SourceScan {
                 if held.contains(id) { batch.processed += group.count }
                 else { ready.append(group) }
             }
+            // The round may confirm an outage only after this directory has drained.
+            batch.heldIdentities = held
             pairs.removeAll()
             held.removeAll()
         }
@@ -108,8 +117,9 @@ final class SourceScan {
             if let failure = error as? SyncProblem, failure.code == .sourceTimeout || failure.code == .sourceBusy {
                 throw failure
             }
-            try await reads.perform(folder.id) { [folder] in try folder.checkReadable() }
-            batch.issues.append(Issue(stage: .directory, path: url.path, reason: error.localizedDescription, code: .subdirectory, sourceID: folder.id))
+            let code: Issue.Code = SourceFolder.isMissing(error) ? .fileMissing : .subdirectory
+            batch.issues.append(Issue(stage: .directory, path: url.path, reason: error.localizedDescription,
+                                      code: code, sourceID: folder.id))
             return
         }
         try check()
@@ -117,14 +127,12 @@ final class SourceScan {
         files = page.files[...]
         batch.issues = page.errors
         for issue in page.errors {
-            if issue.code == .other { needsRootCheck = true }
             if let id = try store.previousPairIdentity(at: issue.path) { held.insert(id) }
         }
     }
 
-    func noteFailure(_ file: SourceFile, issue: Issue) throws {
+    func noteFailure(_ file: SourceFile) throws {
         if let id = try store.previousPairIdentity(at: file.fileKey) { held.insert(id) }
-        if issue.code == .other || issue.code == .videoRead { needsRootCheck = true }
     }
 
     private func prepare(into batch: inout FolderBatch) async throws {
@@ -166,7 +174,7 @@ final class SourceScan {
             if file.isMOV && (issue.code == .invalidMedia || issue.code == .videoRead) {
                 batch.unreadableMovies.append((file, issue))
             } else {
-                try noteFailure(file, issue: issue)
+                try noteFailure(file)
                 batch.processed += 1
                 batch.issues.append(issue)
             }

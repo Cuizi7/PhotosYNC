@@ -279,14 +279,20 @@ extension Resource {
 
     func hasSameBytes(as other: Resource, allowed: () -> Bool, progressed: () -> Void = {}) throws -> Bool {
         defer { withExtendedLifetime((self, other)) {} }
+        // The reference is a Photos original, even when the first handle
+        // belongs to a source file with its own retry deadline.
+        func reference<T>(_ read: () throws -> T) throws -> T {
+            do { return try read() }
+            catch { throw Issue(stage: .verify, path: other.name, error: error) }
+        }
         let first = try FileHandle(forReadingFrom: url)
         defer { try? first.close() }
-        let second = try FileHandle(forReadingFrom: other.url)
+        let second = try reference { try FileHandle(forReadingFrom: other.url) }
         defer { try? second.close() }
         while true {
             guard allowed(), !Task.isCancelled else { throw CancellationError() }
             let a = try first.read(upToCount: 1 << 20)
-            let b = try second.read(upToCount: 1 << 20)
+            let b = try reference { try second.read(upToCount: 1 << 20) }
             if a != b { return false }
             if a == nil { return true }
             progressed()

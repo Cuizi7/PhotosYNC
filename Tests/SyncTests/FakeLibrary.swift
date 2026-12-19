@@ -89,6 +89,10 @@ final class FakeLibrary: PhotoLibrary {
                  bind: @escaping (String) throws -> Void, submittedRemoval: @escaping () -> Void) async -> Outcome {
         beforeWrite?()
         guard allowed() else { return .rejected("stopped") }
+        if case .create(let upload) = change {
+            do { try upload.validateSources() }
+            catch { return Outcome(refusal: error) }
+        }
         if case .create(let upload) = change, let replacing = upload.replacing {
             do {
                 try replacing.checkCurrent {

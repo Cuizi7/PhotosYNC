@@ -205,15 +205,152 @@ final class LivePhotoTests: SyncTestCase {
         XCTAssertTrue(fake.writes.isEmpty)
     }
 
+    func testDisconnectDuringLiveComparisonRecoversWithoutReimport() async throws {
+        for index in 1...22 {
+            try disk.livePair(in: "a", name: "pair-\(index)", identifier: UUID().uuidString)
+        }
+        let files = FileManager.default
+        let offline = disk.root.appendingPathComponent("unmounted")
+        let originals = disk.root.appendingPathComponent("independent-originals")
+        try files.copyItem(at: source.root, to: originals)
+        // Photos owns a separate copy even if the source disappears.
+        fake.beforeCallback = { [weak fake] in
+            guard let id = fake?.lastPlaceholder, let item = fake?.items[id] else { return }
+            fake?.items[id]?.files = item.files.mapValues { originals.appendingPathComponent($0.lastPathComponent) }
+        }
+        let reads = SourceReads()
+        var savedBeforeLoss = 0
+        let lost = await SyncRound(store: store, library: fake, encoder: encoder, reads: reads)
+            .run(sources: [source]) { state in
+                if state.targets >= 8 && savedBeforeLoss == 0 {
+                    savedBeforeLoss = state.targets
+                    moveSource(self.source.root, to: offline)
+                }
+            }
+        XCTAssertGreaterThanOrEqual(savedBeforeLoss, 8)
+        XCTAssertLessThan(savedBeforeLoss, 22)
+        XCTAssertEqual(lost.targets, savedBeforeLoss)
+        XCTAssertEqual(lost.phase, .offline)
+        XCTAssertEqual(ProgressSnapshot(lost).recoveryRoots, [source.id])
+        XCTAssertTrue(lost.issues.isEmpty)
+        XCTAssertTrue(lost.cleanup.isEmpty)
+        try files.moveItem(at: offline, to: source.root)
+        let recovered = await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
+        XCTAssertEqual(recovered.phase, .complete)
+        XCTAssertEqual(recovered.targets, 22 - savedBeforeLoss)
+        let again = await scan()
+        XCTAssertEqual(again.targets, 0)
+        XCTAssertEqual(fake.physicalWrites, 22)
+        XCTAssertEqual(fake.items.values.filter { $0.asset.live }.count, 22)
+        XCTAssertTrue(fake.deletedIDs.isEmpty)
+    }
+
+    func testQuickRemountRetriesOnlyInterruptedFiles() async throws {
+        fake.add("paired.jpg", id: "target", paired: "paired.mov")
+        try disk.put("a/broken.jpg", "corrupt.heic")
+        try disk.put("a/input.mov", "paired.mov")
+        try disk.put("b/input.mov", "above.mov")
+        let offline = disk.root.appendingPathComponent("gone")
+        let root = try XCTUnwrap(source).root
+        var now = ContinuousClock.now
+        let reads = SourceReads(retryNow: { now })
+        fake.onRead = { _, part in
+            if part == .motion { moveSource(root, to: offline) }
+        }
+        let interrupted = await SyncRound(store: store, library: fake, encoder: encoder, reads: reads)
+            .run(sources: [source, other])
+        XCTAssertEqual(interrupted.sources.map(\.state), [.offline, .finished])
+        XCTAssertEqual(interrupted.issues.map(\.code), [.invalidMedia])
+        XCTAssertEqual(interrupted.imported, 1)
+        fake.onRead = nil
+        try FileManager.default.moveItem(at: offline, to: root)
+        now += .seconds(300)
+        let resumed = await SyncRound(store: store, library: fake, encoder: encoder, reads: reads)
+            .run(sources: [source, other])
+        XCTAssertEqual(resumed.issues.map(\.code), [.fileBackoff])
+        XCTAssertEqual(resumed.skipped, 1)
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
+    func testLostKnownSourceCannotEnableLibraryCleanupInTheInterruptedRound() async throws {
+        fake.add("paired.jpg", id: "native", paired: "paired.mov")
+        try disk.put("a/input.mov", "paired.mov")
+        let first = await scan()
+        XCTAssertEqual(first.skipped, 1)
+        fake.add("paired.jpg", id: "old")
+        let offline = disk.root.appendingPathComponent("gone")
+        for withUnrelatedFile in [false, true] {
+            if withUnrelatedFile {
+                try FileManager.default.moveItem(at: offline, to: source.root)
+                try disk.put("a/plain.jpg")
+            }
+            let lost = await SyncRound(store: store, library: fake, encoder: encoder, listing: { folder, url in
+                let page = try await folder.list(url)
+                try FileManager.default.moveItem(at: folder.root, to: offline)
+                return page
+            }).run(sources: [source])
+            XCTAssertEqual(lost.phase, .offline)
+            XCTAssertTrue(lost.cleanup.isEmpty)
+        }
+        let independent = await scan()
+        XCTAssertEqual(independent.cleanupCount, 1)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testDisconnectBeforeSavingOneHalfHoldsItsPartnerInAnotherSource() async throws {
+        try disk.put("a/still.jpg", "paired.jpg")
+        try disk.put("b/motion.mov", "paired.mov")
+        try disk.put("b/unrelated.mov", "above.mov")
+        let root = try XCTUnwrap(source).root
+        let offline = disk.root.appendingPathComponent("gone")
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        fake.beforeWrite = { [weak fake] in
+            fake?.beforeWrite = nil
+            moveSource(root, to: offline)
+            gate.continuation.finish()
+        }
+        let second = other.id
+        let interrupted = await SyncRound(store: store, library: fake, encoder: encoder, listing: { folder, url in
+            if folder.id == second { for await _ in gate.stream {} }
+            return try await folder.list(url)
+        }).run(sources: [source, other])
+        XCTAssertEqual(interrupted.sources.map(\.state), [.offline, .finished])
+        XCTAssertTrue(interrupted.issues.isEmpty)
+        XCTAssertEqual(fake.writes, [["unrelated.mov"]])
+        XCTAssertTrue(interrupted.cleanup.isEmpty)
+    }
+
+    func testDisconnectDuringDeferredPairReviewHoldsTheWholeGroup() async throws {
+        for id in ["first", "second"] { fake.add("paired.jpg", id: id, paired: "paired.mov") }
+        try disk.put("a/input.mov", "paired.mov")
+        let offline = disk.root.appendingPathComponent("gone")
+        let root = try XCTUnwrap(source).root
+        fake.onRead = { [weak fake] _, part in
+            guard part == .motion else { return }
+            fake?.onRead = nil
+            moveSource(root, to: offline)
+        }
+        let interrupted = await scan()
+        XCTAssertEqual(interrupted.phase, .offline)
+        XCTAssertTrue(interrupted.issues.isEmpty)
+        XCTAssertTrue(interrupted.cleanup.isEmpty)
+        XCTAssertTrue(fake.writes.isEmpty)
+        let libraryOnly = await scan()
+        XCTAssertEqual(libraryOnly.cleanupCount, 1)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
     func testRepeatedOriginalReadFailureBacksOffAcrossSuccessfulMetadataChecks() async throws {
         fake.add("paired.jpg", id: "live", paired: "paired.mov")
         let sourceURL = try disk.put("a/motion.mov", "paired.mov")
         let offline = disk.root.appendingPathComponent("offline.mov")
         let files = FileManager.default
-        var now: TimeInterval = 0
-        let reads = SourceReads(clock: { now })
+        let start = ContinuousClock.now
+        var now = start
+        let reads = SourceReads(retryNow: { now })
         func run(_ minutes: Int) async -> RoundResult {
-            now = TimeInterval(minutes * 60)
+            now = start + .seconds(minutes * 60)
             return await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
         }
 
@@ -434,6 +571,51 @@ final class LivePhotoTests: SyncTestCase {
         XCTAssertEqual(result.conflicts, 1)
         XCTAssertTrue(fake.writes.isEmpty)
         try assertSourceReasons(result, [[:]])
+    }
+
+    func testOutageDoesNotHideMovieFailuresAlreadyFoundBeforeCheckingPhotos() async throws {
+        fake.add("above.mov", id: "long")
+        fake.items["long"]?.asset.duration = 45
+        fake.reportsSizes = false
+        try disk.put("a/first.mov", "corrupt.mov")
+        try disk.put("a/second.mov", "corrupt.mov")
+        let root = try XCTUnwrap(source).root
+        let offline = disk.root.appendingPathComponent("gone")
+        fake.digestOnly = { _, _ in
+            moveSource(root, to: offline)
+            return try Resource(Fixtures.original("above.mov")).contentID()
+        }
+        let reads = SourceReads()
+        let lost = await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
+        XCTAssertEqual(lost.phase, .offline)
+        let parserFailures = lost.issues.filter { $0.code == .videoRead || $0.code == .invalidMedia }
+        XCTAssertFalse(parserFailures.isEmpty)
+        fake.digestOnly = nil
+        try FileManager.default.moveItem(at: offline, to: root)
+        let resumed = await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
+        let delayed = resumed.issues.filter { $0.code == .fileBackoff }
+        XCTAssertEqual(Set(parserFailures.map(\.path)), Set(delayed.map(\.path)))
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testMissingLibraryCopyDuringComparisonDoesNotDelayTheSourceMovie() async throws {
+        fake.add("paired.jpg", id: "existing", paired: "paired.mov")
+        try disk.put("a/input.mov", "paired.mov")
+        let reads = SourceReads()
+        func run() async -> RoundResult {
+            await SyncRound(store: store, library: fake, encoder: encoder, reads: reads).run(sources: [source])
+        }
+        fake.items["existing"]?.files[.motion] = disk.root.appendingPathComponent("missing-original.mov")
+        let interrupted = await run()
+        XCTAssertEqual(interrupted.phase, .partial)
+        XCTAssertEqual(interrupted.sources.first?.state, .finished)
+        XCTAssertFalse(interrupted.issues.isEmpty)
+        XCTAssertTrue(interrupted.issues.allSatisfy { $0.sourceID == nil })
+        fake.items["existing"]?.files[.motion] = Fixtures.original("paired.mov")
+        let resumed = await run()
+        XCTAssertTrue(resumed.issues.isEmpty)
+        XCTAssertEqual(resumed.skipped, 1)
+        XCTAssertTrue(fake.writes.isEmpty)
     }
 
     func testLibraryMotionLimitIsNotAttributedToAnImmediateSourceMovie() async throws {

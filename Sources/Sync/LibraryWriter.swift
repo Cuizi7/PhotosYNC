@@ -152,26 +152,32 @@ final class LibraryWriter {
 
     func create(_ upload: Import, allowed: @escaping () -> Bool) async throws -> Asset {
         for file in upload.files {
-            try await reads.validate(file)
+            do { try await reads.validate(file) }
+            catch let problem as SyncProblem where problem.code == .sourceBusy || problem.code == .fileBusy { throw problem }
+            catch {
+                try SyncInterrupted.propagate(error)
+                throw Issue(stage: .read, file: file, error: error)
+            }
         }
         switch try await submit(.create(upload), allowed: allowed) {
         case .unknown: throw SyncInterrupted.uncertain
+        case .sourceFailure(let issue): throw issue
         case .rejected(let message, _): throw SyncProblem(message)
         case .saved(let id):
             // The local receipt has committed, even if the following lookup or verification fails.
             for file in upload.files { imports[file.sourceID, default: 0] += 1 }
             if let id { targets.insert(id) }
-            guard let id, let target = try await library.lookup(id) else { throw SyncInterrupted.libraryChanged }
+            guard let id, let target = try await library.lookup(id) else { throw SyncInterrupted.libraryChanged(nil) }
             // PhotoKit copies asynchronously. If a source changed, retain the receipt but
             // let the next catalog pass index the actual asset instead of borrowing its input.
             for file in upload.files {
                 let part: Part = target.live && file.kind == .video ? .motion : .original
                 if let length = target.resourceSizes[part], length != file.byteCount {
-                    throw SyncInterrupted.libraryChanged
+                    throw SyncInterrupted.libraryChanged(nil)
                 }
                 do { try await reads.validate(file) }
                 catch is CancellationError { throw CancellationError() }
-                catch { throw SyncInterrupted.libraryChanged }
+                catch { throw SyncInterrupted.libraryChanged(Issue(stage: .read, file: file, error: error)) }
             }
             try store.transaction {
                 for file in upload.files {
@@ -221,7 +227,7 @@ final class LibraryWriter {
                 let result = Result {
                     switch outcome {
                     case .saved(let id): try store.confirm(intent, id: id)
-                    case .rejected: try store.reject(video: intent.rejectedVideo(outcome))
+                    case .rejected, .sourceFailure: try store.reject(video: intent.rejectedVideo(outcome))
                     case .unknown: break
                     }
                     return outcome

@@ -61,9 +61,8 @@ final class DesktopSession: ObservableObject {
             evidence: .live(pair, natives: [target]))
         let controller = try SyncController(store: store, automatic: false) { _, _, _, _ in
             RoundResult(total: 98_761, checked: 3_420, retryCount: 2, issues: [
-                Issue(stage: .root, path: paths[1], reason: "网络目录暂时不可用", sourceID: paths[1]),
                 Issue(stage: .read, path: paths[2] + "/2024/11/Scan_0128.jpg", reason: "读取文件失败", sourceID: paths[2])
-            ], cleanup: [example])
+            ], cleanup: [example], sources: [SourceProgress(sourceID: paths[1], state: .offline)])
         }
         return DesktopSession(controller: controller, demoAccess: access)
     }

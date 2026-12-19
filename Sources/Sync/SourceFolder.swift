@@ -57,6 +57,12 @@ private extension URL {
     }
 }
 
+enum RootAccess<Value> {
+    case ready(Value)
+    case offline
+    case failed(Issue)
+}
+
 struct SourceFolder: Codable, Hashable, Identifiable, Sendable {
     let root: URL
     var enabled: Bool
@@ -70,6 +76,36 @@ struct SourceFolder: Codable, Hashable, Identifiable, Sendable {
     func overlaps(_ other: SourceFolder) -> Bool {
         let a = root.pathComponents, b = other.root.pathComponents
         return a.starts(with: b) || b.starts(with: a)
+    }
+
+    static func isMissing(_ error: Error) -> Bool {
+        switch error {
+        case POSIXError.ENOENT, CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile: return true
+        default: return false
+        }
+    }
+
+    // Call only at the root boundary. A missing child does not prove the root is offline.
+    func access<T>(_ operation: () async throws -> T) async throws -> RootAccess<T> {
+        do { return .ready(try await operation()) }
+        catch {
+            try SyncInterrupted.propagate(error)
+            if Self.isMissing(error) { return .offline }
+            switch error {
+            case POSIXError.ETIMEDOUT:
+                return .failed(Issue(stage: .stalled, path: id, reason: error.localizedDescription,
+                                     code: .sourceTimeout, sourceID: id))
+            case let problem as SyncProblem where problem.code == .sourceTimeout || problem.code == .sourceBusy:
+                return .failed(Issue(stage: .stalled, path: id, error: problem, sourceID: id))
+            default:
+                return .failed(Issue(stage: .access, path: id, reason: error.localizedDescription,
+                                     code: .sourceAccess, sourceID: id))
+            }
+        }
+    }
+
+    func probe(using reads: SourceReads) async throws -> RootAccess<Void> {
+        try await access { try await reads.perform(id) { try checkReadable() } }
     }
 
     func check() throws { try root.requireDirectory() }

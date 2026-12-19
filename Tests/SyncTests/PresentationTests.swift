@@ -21,14 +21,14 @@ final class PresentationTests: XCTestCase {
     }
 
     func testOfflineDuringImport() {
-        let status = SyncIssues(items: [
-            Issue(stage: .root, path: "/Volumes/NAS", reason: "network", sourceID: "/Volumes/NAS"),
+        let round = RoundResult(phase: .syncing, stage: .sources, issues: [
             Issue(stage: .read, path: "/Volumes/NAS/sub/a.jpg", reason: "unreadable", sourceID: "/Volumes/NAS"),
             Issue(stage: .directory, path: "/Volumes/B/b", reason: "denied", sourceID: "/Volumes/B"),
             Issue(stage: .verify, path: "other.jpg", reason: "other root", sourceID: "/Volumes/BB"),
             Issue(stage: .verify, path: "/Volumes/C/library.jpg", reason: "library")
-        ])
-        XCTAssertEqual(status.sourceStatus("/Volumes/NAS"), "来源目录不可用，等待恢复")
+        ], sources: [SourceProgress(sourceID: "/Volumes/NAS", state: .offline)])
+        let status = ProgressSnapshot(round)
+        XCTAssertEqual(status.sourceStatus("/Volumes/NAS"), "离线，等待恢复")
         XCTAssertEqual(status.sourceStatus("/Volumes/B"), "部分子目录不可用")
         XCTAssertEqual(status.sourceStatus("/Volumes/BB"), "1 项文件问题")
         XCTAssertNil(status.sourceStatus("/Volumes/C"))
@@ -59,6 +59,8 @@ final class PresentationTests: XCTestCase {
         await waitFor(demo.controller) { $0.round.fraction != nil && $0.round.cleanupCount > 0 }
         XCTAssertEqual(attempts, 0)
         XCTAssertTrue(demo.demo)
+        XCTAssertEqual(demo.controller.snapshot.issues.items.count, 1)
+        XCTAssertEqual(demo.controller.snapshot.recoveryRoots, [demo.controller.sources[1].id])
         let menu = StatusMenu(session: demo)
         let settings = SettingsView(session: demo, appInfo: ["CFBundleShortVersionString": "0.5.2", "CFBundleVersion": "38"])
         let denied = try DesktopSession.demoSession(access: .denied)

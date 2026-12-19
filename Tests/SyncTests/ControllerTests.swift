@@ -283,14 +283,15 @@ final class ControllerTests: SyncTestCase {
         XCTAssertEqual(sync.snapshot.round.sources.map(\.sourceID), [source.id])
         XCTAssertEqual(sync.snapshot.round.sources.first?.imported, 1)
         XCTAssertEqual(sync.snapshot.round.sources.first?.skipped, 0)
-        XCTAssertNotNil(sync.snapshot.issues.sourceStatus(missing.id))
+        XCTAssertTrue(sync.snapshot.issues.items.isEmpty)
+        XCTAssertEqual(sync.snapshot.sourceStatus(missing.id), "离线，等待恢复")
         XCTAssertEqual(sync.snapshot.recoveryRoots, [missing.id])
         _ = try disk.directory("offline")
         sync.request(.manual)
         await waitFor(sync) { $0.round.phase == .complete }
         XCTAssertEqual(sync.snapshot.round.sources.map(\.sourceID), [missing.id, source.id])
         XCTAssertEqual(sync.snapshot.round.sources.last?.previous, 1)
-        XCTAssertNil(sync.snapshot.issues.sourceStatus(missing.id))
+        XCTAssertNil(sync.snapshot.sourceStatus(missing.id))
     }
 
     func testSequentialAdditionsDoNotDropOrRescanSources() async throws {
@@ -368,7 +369,7 @@ final class ControllerTests: SyncTestCase {
         XCTAssertEqual(sync.snapshot.round.processed, 1)
         XCTAssertEqual(sync.snapshot.issues.items, previous)
         XCTAssertEqual(sync.snapshot.round.headline, "同步完成 · 新增 1 项")
-        XCTAssertEqual(sync.snapshot.issues.sourceStatus(source.id), "1 项文件问题")
+        XCTAssertEqual(sync.snapshot.sourceStatus(source.id), "1 项文件问题")
         try FileManager.default.removeItem(at: damaged)
         sync.request(.manual)
         await waitFor(sync) { $0.round.phase == .complete }
@@ -389,7 +390,7 @@ final class ControllerTests: SyncTestCase {
         var disabled = try XCTUnwrap(source)
         disabled.enabled = false
         try sync.setSources([disabled, other])
-        XCTAssertNil(sync.snapshot.issues.sourceStatus(source.id))
+        XCTAssertNil(sync.snapshot.sourceStatus(source.id))
         XCTAssertEqual(sync.snapshot.limited, 1)
     }
 
@@ -405,8 +406,8 @@ final class ControllerTests: SyncTestCase {
         await waitFor(sync) { $0.round.stage == .idle && $0.round.sources.first?.sourceID == added.id }
         XCTAssertEqual(sync.snapshot.conflicts, 1)
         XCTAssertEqual(sync.snapshot.round.headline, "同步完成 · 无新增")
-        XCTAssertNotNil(sync.snapshot.issues.sourceStatus(source.id))
-        XCTAssertNil(sync.snapshot.issues.sourceStatus(added.id))
+        XCTAssertNotNil(sync.snapshot.sourceStatus(source.id))
+        XCTAssertNil(sync.snapshot.sourceStatus(added.id))
         XCTAssertTrue(fake.writes.isEmpty)
     }
 
@@ -425,6 +426,46 @@ final class ControllerTests: SyncTestCase {
             XCTAssertEqual(sync.snapshot.round.headline, existing == missing ? "等待来源恢复" : "本轮已结束")
             XCTAssertEqual(sync.snapshot.recoveryRoots.count, existing == missing ? 2 : 1)
         }
+    }
+
+    func testDisabledOfflineSourceIsForgottenWhilePaused() async throws {
+        let absent = SourceFolder(disk.root.appendingPathComponent("missing"))
+        try store.setSources([absent])
+        let sync = try controller(store)
+        sync.request(.start)
+        await waitFor(sync) { $0.round.phase == .offline }
+        XCTAssertTrue(sync.snapshot.issues.items.isEmpty)
+        sync.pause()
+        try sync.setSources([SourceFolder(absent.root, enabled: false)])
+        XCTAssertTrue(sync.snapshot.recoveryRoots.isEmpty)
+        XCTAssertNil(sync.snapshot.sourceStatus(absent.id))
+        sync.resume()
+        await waitFor(sync) { $0.round.stage == .idle }
+        XCTAssertEqual(sync.snapshot.round.phase, .action)
+    }
+
+    func testLateOfflineScanCannotRestoreAnIssueForARemovedSource() async throws {
+        let absent = SourceFolder(disk.root.appendingPathComponent("missing"))
+        try store.setSources([absent])
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        let started = expectation(description: "source check in flight")
+        let sync = try SyncController(store: store, automatic: false) { folders, _, _, _ in
+            if folders.contains(where: { $0.id == absent.id }) {
+                started.fulfill()
+                for await _ in gate.stream {}
+                return RoundResult(phase: .offline, stage: .idle,
+                                   sources: [SourceProgress(sourceID: absent.id, state: .offline)])
+            }
+            return RoundResult(phase: .complete, stage: .idle)
+        }
+        sync.request(.start)
+        await fulfillment(of: [started], timeout: 3)
+        try sync.setSources([source])
+        gate.continuation.finish()
+        await waitFor(sync) { $0.round.phase == .complete }
+        XCTAssertTrue(sync.snapshot.recoveryRoots.isEmpty)
+        XCTAssertNil(sync.snapshot.sourceStatus(absent.id))
     }
 
     func testScheduleAndWakeCoalesceOverlappingRequests() async throws {
@@ -452,6 +493,29 @@ final class ControllerTests: SyncTestCase {
         XCTAssertEqual(started, 4)
     }
 
+    func testMidScanDisconnectionIsPublishedWhileAnotherRootIsReading() async throws {
+        let first = source.id, second = other.id
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        let sync = try SyncController(store: store, automatic: false) { _, _, _, emit in
+            var state = RoundResult(phase: .syncing, stage: .sources, sources: [
+                SourceProgress(sourceID: first, state: .reading), SourceProgress(sourceID: second, state: .reading)
+            ])
+            emit(state)
+            state.sources[0].state = .offline
+            emit(state)
+            for await _ in gate.stream {}
+            state.stage = .idle
+            state.phase = .partial
+            return state
+        }
+        sync.request(.start)
+        await waitFor(sync) { $0.round.stage == .sources && $0.sourceStatus(first) == "离线，等待恢复" }
+        XCTAssertTrue(sync.snapshot.issues.items.isEmpty)
+        gate.continuation.finish()
+        await waitFor(sync) { $0.round.phase == .partial }
+    }
+
     func testManualRescanClearsOnlyTheRecoveredRootBeforeOtherSourcesFinish() async throws {
         let first = source.id, second = other.id
         let records = try XCTUnwrap(store)
@@ -475,12 +539,12 @@ final class ControllerTests: SyncTestCase {
         XCTAssertEqual(sync.snapshot.round.headline, "等待来源恢复")
         recovered = true
         sync.request(.manual)
-        await waitFor(sync) { $0.round.stage == .sources && $0.issues.sourceStatus(first) == nil }
-        XCTAssertNotNil(sync.snapshot.issues.sourceStatus(second))
+        await waitFor(sync) { $0.round.stage == .sources && $0.sourceStatus(first) == nil }
+        XCTAssertNotNil(sync.snapshot.sourceStatus(second))
         gate.continuation.finish()
         await waitFor(sync) { $0.round.stage == .idle }
         XCTAssertEqual(sync.snapshot.round.headline, "本轮已结束")
-        XCTAssertNil(sync.snapshot.issues.sourceStatus(first))
+        XCTAssertNil(sync.snapshot.sourceStatus(first))
         XCTAssertEqual(sync.snapshot.issues.items.map(\.stage), [.stalled])
     }
 
@@ -507,7 +571,7 @@ final class ControllerTests: SyncTestCase {
         try disk.put("offline/recovered.mov", "above.mov")
         sync.request(.manual)
         await fulfillment(of: [lookup], timeout: 3)
-        await waitFor(sync) { $0.round.stage == .sources && $0.issues.sourceStatus(folder.id) == nil }
+        await waitFor(sync) { $0.round.stage == .sources && $0.sourceStatus(folder.id) == nil }
         XCTAssertTrue(fake.writes.isEmpty)
 
         gate.continuation.finish()
@@ -543,8 +607,8 @@ final class ControllerTests: SyncTestCase {
         XCTAssertEqual(fake.catalogs, 1, "A readable root with a timeout must not keep restarting sync")
         try disk.put("absent/recovered.mov", "above.mov")
         await waitFor(sync) { $0.round.phase == .preparing }
-        XCTAssertNil(sync.snapshot.issues.sourceStatus(absent.id))
-        XCTAssertNotNil(sync.snapshot.issues.sourceStatus(stalled))
+        XCTAssertNil(sync.snapshot.sourceStatus(absent.id))
+        XCTAssertNotNil(sync.snapshot.sourceStatus(stalled))
         gate.continuation.finish()
         await waitFor(sync) { $0.round.stage == .idle && $0.round.sources.map(\.state) == [.stalled, .finished] }
         XCTAssertEqual(sync.snapshot.round.phase, .partial)

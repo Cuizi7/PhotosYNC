@@ -1,5 +1,10 @@
 import XCTest
 
+func moveSource(_ root: URL, to destination: URL, file: StaticString = #filePath, line: UInt = #line) {
+    do { try FileManager.default.moveItem(at: root, to: destination) }
+    catch { XCTFail("Cannot simulate a source outage: \(error)", file: file, line: line) }
+}
+
 final class FixtureDirectory {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     var database: URL { root.appendingPathComponent("records.sqlite") }
@@ -22,15 +27,21 @@ final class FixtureDirectory {
 
     // The portable JPEG and MOV each embed one fixed-length pairing identifier.
     func secondPair(in folder: String) throws -> (photo: URL, movie: URL) {
-        func copy(_ name: String) throws -> URL {
-            let url = try put(folder + "/" + name, name)
+        try livePair(in: folder, name: "paired", identifier: "22222222-2222-3333-4444-555555555555")
+    }
+
+    @discardableResult
+    func livePair(in folder: String, name: String, identifier: String) throws -> (photo: URL, movie: URL) {
+        func copy(_ ext: String) throws -> URL {
+            let url = try put(folder + "/" + name + "." + ext, "paired." + ext)
             var data = try Data(contentsOf: url)
             let range = try XCTUnwrap(data.range(of: Data("11111111-2222-3333-4444-555555555555".utf8)))
-            data.replaceSubrange(range, with: "22222222-2222-3333-4444-555555555555".utf8)
+            XCTAssertEqual(range.count, identifier.utf8.count)
+            data.replaceSubrange(range, with: identifier.utf8)
             try data.write(to: url)
             return url
         }
-        return try (copy("paired.jpg"), copy("paired.mov"))
+        return try (copy("jpg"), copy("mov"))
     }
 
     deinit { try? FileManager.default.removeItem(at: root) }

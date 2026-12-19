@@ -11,7 +11,7 @@ struct CleanupSummary {
     var issues: [Issue] = []
 }
 enum SyncInterrupted: Error {
-    case uncertain, libraryChanged
+    case uncertain, libraryChanged(Issue?)
 
     static func propagate(_ error: Error) throws {
         if error is SyncInterrupted || error is StorageError || error is CancellationError || error is LibraryUnavailable { throw error }
@@ -131,6 +131,7 @@ struct LivePhoto {
     // failed source read even when the rest of the pair is reviewed later.
     private func read<T>(_ file: SourceFile, _ operation: (SourceFile) async throws -> T) async throws -> T {
         do { return try await operation(file) }
+        catch let issue as Issue { throw issue }
         catch {
             try SyncInterrupted.propagate(error)
             throw Issue(stage: .read, file: file, error: error)
@@ -334,7 +335,8 @@ struct LivePhoto {
         return try await verification.review(id, selection, singles, record, singlesExcluded: excluded, issues: &issues)
     }
 
-    func finish(_ groups: [PairGroup]) async throws -> CleanupSummary {
+    func finish(_ groups: [PairGroup], holding: (String, [PairGroup]) -> Bool,
+                onReadFailure: (Issue) async throws -> Void) async throws -> CleanupSummary {
         var result = CleanupSummary()
         let waiting = Dictionary(grouping: groups, by: \.id)
         let ids = Set(index.groups.keys).union(waiting.keys)
@@ -342,10 +344,13 @@ struct LivePhoto {
             try index.check()
             let singles = index.members(of: identity).filter { !$0.live }
             let sources = waiting[identity] ?? []
+            if holding(identity, sources) { continue }
             do {
                 if let group = try await review(identity, sources, singles, issues: &result.issues) {
                     result.cleanup.append(group)
                 }
+            } catch let issue as Issue where issue.stage == .read {
+                try await onReadFailure(issue)
             } catch let issue as Issue {
                 result.issues.append(issue)
             } catch {

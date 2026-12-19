@@ -111,8 +111,6 @@ struct SettingsView: View {
                 }.frame(height: CGFloat(min(4, controller.sources.count)) * 49)
                     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
             }
-            Text("来源只读。跳过 TIFF、PSD 和 RAW。自动补齐 Live Photo，清理由你发起。\n新版不迁移旧记录，可能重新导入。")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 

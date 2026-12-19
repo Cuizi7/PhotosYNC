@@ -94,7 +94,7 @@ final class SyncController: ObservableObject {
         timer?.cancel()
         let roundID = UUID().uuidString
         let prior = snapshot
-        let offline = Set(prior.recoveryRoots)
+        let offline = prior.offlineRoots
         let othersOffline = unscanned.allSatisfy { !$0.enabled || offline.contains($0.id) }
         let token = RunPermit(id: roundID, cleanup: cleanup, confirmingEdits: confirmingEdits,
                               otherSourcesOffline: othersOffline, retryRejectedVideos: reason == .manual,
@@ -116,14 +116,14 @@ final class SyncController: ObservableObject {
         }
         permit = token
         let previous = prior.issues.retaining(unscanned)
-        snapshot = ProgressSnapshot(RoundResult(cleanup: prior.round.cleanup), retaining: previous)
+        snapshot = ProgressSnapshot(RoundResult(cleanup: prior.round.cleanup), retaining: previous, offline: offline)
         let memory = budget
         let report = Reporter { [weak self] update in
             guard let self, self.permit === token, token.allowed() else { return }
             if reason == .cleanup && self.snapshot.round.pending == .removal { return }
             var merged = update
             merged.cleanup = prior.round.cleanup
-            self.snapshot = ProgressSnapshot(merged, retaining: previous)
+            self.snapshot = ProgressSnapshot(merged, retaining: previous, offline: offline)
         }
 
         active = Task { [weak self, run] in
@@ -134,7 +134,7 @@ final class SyncController: ObservableObject {
             if token.allowed() {
                 var visible = result
                 if result.pending != nil { visible.cleanup = prior.round.cleanup }
-                self.snapshot = ProgressSnapshot(visible, retaining: previous)
+                self.snapshot = ProgressSnapshot(visible, retaining: previous, offline: offline)
                 if reason == .cleanup, result.pending == nil {
                     self.cleanupNotice = result.message
                     self.scanSchedule.queueFullScan()
@@ -175,7 +175,7 @@ final class SyncController: ObservableObject {
     private func settingsChanged() {
         permit?.stop()
         active?.cancel()
-        snapshot.issues.keepEnabled(sources)
+        snapshot.keepEnabled(sources)
         request(.refresh)
     }
 
@@ -199,7 +199,7 @@ final class SyncController: ObservableObject {
 
     private func schedule() {
         guard automatic, !paused else { return }
-        let offline = snapshot.recoveryRoots
+        let offline = sources.filter { $0.enabled && snapshot.recoveryRoots.contains($0.id) }
         let delay = scanSchedule.checkDelay(at: now(), hasOfflineSources: !offline.isEmpty)
         timer?.cancel()
         timer = Task { [weak self, probes] in
@@ -209,15 +209,16 @@ final class SyncController: ObservableObject {
                 self.request(.timer)
                 return
             }
-            for path in offline {
-                let folder = SourceFolder(URL(fileURLWithPath: path, isDirectory: true))
-                let recovered = try? await probes.perform(path) {
-                    try folder.checkReadable()
-                    return true
-                }
-                guard !Task.isCancelled, !self.paused else { return }
-                if recovered == true {
-                    self.snapshot.issues.clearNotice(for: path)
+            for folder in offline {
+                guard let result = try? await folder.probe(using: probes) else { return }
+                guard !Task.isCancelled, !self.paused, self.active == nil,
+                      self.snapshot.recoveryRoots.contains(folder.id) else { return }
+                switch result {
+                case .offline: continue
+                case .failed(let issue):
+                    self.snapshot.endOffline(folder.id, problem: issue)
+                case .ready:
+                    self.snapshot.endOffline(folder.id)
                     self.request(.recovered)
                     return
                 }
@@ -293,7 +294,7 @@ private final class Reporter {
     private var deadline = Date.distantPast
     private var stage: RoundResult.Stage?
     private var knownTotal = false
-    private var unchecked = 0
+    private var sourceStates = [SourceProgress.State]()
     private var hasMessage = false
     private let deliver: @MainActor (RoundResult) -> Void
 
@@ -301,11 +302,11 @@ private final class Reporter {
 
     func send(_ update: RoundResult) {
         let now = Date()
-        let remaining = update.sources.reduce(0) { $0 + ($1.state == .checking ? 1 : 0) }
-        guard stage != update.stage || unchecked != remaining || knownTotal != (update.total != nil)
+        let states = update.sources.map(\.state)
+        guard stage != update.stage || sourceStates != states || knownTotal != (update.total != nil)
             || hasMessage != (update.message != nil) || now >= deadline else { return }
         hasMessage = update.message != nil
-        unchecked = remaining
+        sourceStates = states
         stage = update.stage
         knownTotal = update.total != nil
         deadline = now.addingTimeInterval(0.25)

@@ -177,6 +177,71 @@ final class RecoveryTests: SyncTestCase {
         XCTAssertEqual(fake.physicalWrites, 1)
     }
 
+    func testDisconnectAtFinalSourceCheckDoesNotCommit() async throws {
+        try disk.put("a/still.jpg", "paired.jpg")
+        try disk.put("a/motion.mov", "paired.mov")
+        let root = try XCTUnwrap(source).root
+        let offline = disk.root.appendingPathComponent("gone")
+        fake.beforeWrite = { moveSource(root, to: offline) }
+        let interrupted = await scan()
+        XCTAssertEqual(interrupted.phase, .offline)
+        XCTAssertTrue(interrupted.issues.isEmpty)
+        XCTAssertTrue(fake.writes.isEmpty)
+        XCTAssertNil(try store.pending())
+
+        fake.beforeWrite = nil
+        try FileManager.default.moveItem(at: offline, to: root)
+        let next = await scan()
+        XCTAssertEqual(next.targets, 1)
+        XCTAssertEqual(fake.writes, [["still.jpg", "motion.mov"]])
+    }
+
+    func testMissingFileAtFinalCheckBelongsToItsSource() async throws {
+        try disk.put("a/still.jpg", "paired.jpg")
+        let motion = try disk.put("a/motion.mov", "paired.mov")
+        let moved = disk.root.appendingPathComponent("gone.mov")
+        fake.beforeWrite = { moveSource(motion, to: moved) }
+        let result = await scan()
+        XCTAssertEqual(result.sources.first?.state, .finished)
+        XCTAssertEqual(result.issues.map(\.stage), [.read])
+        XCTAssertEqual(result.issues.first?.sourceID, source.id)
+        XCTAssertEqual(result.issues.first?.path, source.root.appendingPathComponent(motion.lastPathComponent).path)
+        XCTAssertTrue(fake.writes.isEmpty)
+        XCTAssertNil(try store.pending())
+    }
+
+    func testDisconnectAfterSaveStopsBeforeDuplicateWrite() async throws {
+        try disk.put("a/original.jpg")
+        try disk.put("a/subfolder/copy.jpg")
+        try disk.put("b/also.jpg")
+        let root = try XCTUnwrap(source).root
+        let offline = disk.root.appendingPathComponent("gone")
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        fake.beforeCallback = { [weak fake] in
+            guard let id = fake?.lastPlaceholder else { return }
+            fake?.items[id]?.files[.original] = Fixtures.original("plain.jpg")
+            moveSource(root, to: offline)
+            gate.continuation.finish()
+        }
+        let duplicateSource = other.id
+        let first = await SyncRound(store: store, library: fake, encoder: encoder, listing: { folder, url in
+            if folder.id == duplicateSource { for await _ in gate.stream {} }
+            return try await folder.list(url)
+        }).run(sources: [source, other])
+        XCTAssertEqual(fake.physicalWrites, 1)
+        XCTAssertEqual(first.phase, .partial)
+        XCTAssertEqual(first.targets, 1)
+        XCTAssertEqual(first.message, "已保存，待下次核对图库")
+        XCTAssertEqual(ProgressSnapshot(first).recoveryRoots, [source.id])
+        XCTAssertNil(try store.pending())
+        fake.beforeCallback = nil
+        let second = await scan([source, other])
+        XCTAssertEqual(second.skipped, 1)
+        XCTAssertEqual(second.targets, 0)
+        XCTAssertEqual(fake.physicalWrites, 1)
+    }
+
     func testVerificationFailureKeepsSavedCounts() async throws {
         fake.add("paired.mov", id: "old")
         try disk.put("a/part.jpg", "paired.jpg")
@@ -238,12 +303,34 @@ final class RecoveryTests: SyncTestCase {
             if pass == 1 { try disk.put("offline/new.jpg") }
             if pass == 2 { try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: folder.id) }
             let result = await SyncRound(store: legacy, library: fake, encoder: encoder).run(sources: [folder])
-            XCTAssertEqual(ProgressSnapshot(result).issues.sourceStatus(folder.id) != nil, pass != 1)
+            let snapshot = ProgressSnapshot(result)
+            XCTAssertEqual(snapshot.sourceStatus(folder.id) != nil, pass != 1)
+            XCTAssertEqual(result.issues.isEmpty, pass != 2)
+            XCTAssertTrue(snapshot.recoveryRoots.isEmpty)
             XCTAssertEqual(result.headline, "等待 Photos 确认")
             XCTAssertEqual(result.pending, .removal)
             XCTAssertTrue(result.activity.contains("人工核实"))
         }
         XCTAssertEqual(fake.catalogs, 0)
+        XCTAssertTrue(fake.writes.isEmpty)
+    }
+
+    func testPendingRemovalReportsEachRecoveredSourceBeforeTheNextProbeFinishes() async throws {
+        let db = disk.root.appendingPathComponent("pending.sqlite")
+        try SQLiteFixture(db).loadV1("Removal")
+        let legacy = try Store(at: db)
+        let previous = Set([source.id, other.id])
+        var sawPartialRecovery = false
+        let result = await SyncRound(store: legacy, library: fake, encoder: encoder).run(sources: [source, other]) {
+            guard $0.pending == .removal else { return }
+            let snapshot = ProgressSnapshot($0, offline: previous)
+            if snapshot.offlineRoots.count == 1 { sawPartialRecovery = true }
+            XCTAssertTrue(snapshot.recoveryRoots.isEmpty)
+            XCTAssertEqual(snapshot.round.phase, .awaitingPhotos)
+        }
+        XCTAssertTrue(sawPartialRecovery)
+        XCTAssertTrue(ProgressSnapshot(result, offline: previous).offlineRoots.isEmpty)
+        XCTAssertEqual(result.pending, .removal)
         XCTAssertTrue(fake.writes.isEmpty)
     }
 

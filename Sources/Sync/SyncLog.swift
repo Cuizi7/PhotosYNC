@@ -39,7 +39,7 @@ final class SyncLog: @unchecked Sendable {
         let saved: Bool
         switch outcome {
         case .saved: saved = true
-        case .rejected: saved = false
+        case .rejected, .sourceFailure: saved = false
         case .unknown: return
         }
         let inputs: Int, retired: Int
