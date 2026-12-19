@@ -3,6 +3,92 @@ import XCTest
 import Photos
 
 final class ExactContentTests: SyncTestCase {
+    private func editedVideo(_ output: String = "below.mov") {
+        fake.add("above.mov", id: "edited")
+        fake.items["edited"]?.asset.name = "clip.mp4"
+        fake.items["edited"]?.asset.edited = true
+        fake.items["edited"]?.files[.edit] = Fixtures.original(output)
+    }
+
+    func testEditedVideoRenamedAcrossExtensions() async throws {
+        editedVideo()
+        let file = try SourceFile(folder: source, url: disk.put("a/backup.mov", "below.mov"), kind: .video)
+        for _ in 0..<2 {
+            let result = await scan()
+            XCTAssertEqual(result.targets, 0)
+            XCTAssertEqual(result.previous, 0)
+            XCTAssertEqual(result.skipped, 1)
+            XCTAssertEqual(result.decisions["与图库编辑版内容相同"], 1)
+            XCTAssertNil(try store.receipt(file))
+            XCTAssertEqual(fake.physicalWrites, 0)
+            try await restart()
+        }
+    }
+
+    func testUnreadableEditedVideoOnlyHoldsPossibleCopy() async throws {
+        editedVideo()
+        fake.denied["edited"] = [.edit]
+        try disk.put("a/backup.mov", "below.mov")
+        try disk.put("b/plain.jpg")
+        let result = await scan([source, other])
+        XCTAssertEqual(result.issues.map(\.stage), [.library])
+        XCTAssertEqual(fake.writes, [["plain.jpg"]])
+        fake.denied.removeAll()
+        let retry = await scan()
+        XCTAssertEqual(retry.decisions["与图库编辑版内容相同"], 1)
+        XCTAssertEqual(retry.targets, 0)
+    }
+
+    func testEditedVideoWithNoRevisionDoesNotBecomeImportHistory() async throws {
+        editedVideo()
+        fake.items["edited"]?.asset.revision = nil
+        try disk.put("a/backup.mov", "below.mov")
+        let same = await scan()
+        XCTAssertEqual(same.skipped, 1)
+        fake.items["edited"]?.files[.edit] = Fixtures.original("equal.mov")
+        let different = await scan()
+        XCTAssertEqual(different.targets, 1)
+    }
+
+    func testEditedVideoOutsidePersonalLibraryCannotPreventImport() async throws {
+        editedVideo()
+        fake.items["edited"]?.asset.inUserLibrary = false
+        try disk.put("a/backup.mov", "below.mov")
+        let result = await scan()
+        XCTAssertEqual(result.targets, 1)
+    }
+
+    func testAmbiguousEditCannotUseWarmDigest() async throws {
+        editedVideo()
+        try disk.put("a/backup.mov", "below.mov")
+        let first = await scan()
+        XCTAssertEqual(first.skipped, 1)
+        try await restart()
+        fake.items["edited"]?.asset.ambiguousEdit = .edit
+        let ambiguous = await scan()
+        XCTAssertEqual(ambiguous.skipped, 0)
+        XCTAssertEqual(ambiguous.issues.map(\.stage), [.library])
+        XCTAssertEqual(fake.physicalWrites, 0)
+    }
+
+    func testEditedVideoCacheExpiresAndUnknownLengthsAreCompared() async throws {
+        editedVideo()
+        fake.reportsSizes = false
+        try disk.put("a/backup.mov", "below.mov")
+        let first = await scan()
+        XCTAssertEqual(first.skipped, 1)
+        try await restart()
+        fake.denied["edited"] = [.edit]
+        let cached = await scan()
+        XCTAssertTrue(cached.issues.isEmpty)
+        XCTAssertEqual(cached.skipped, 1)
+        fake.denied.removeAll()
+        fake.items["edited"]?.asset.revision = "2"
+        fake.items["edited"]?.files[.edit] = Fixtures.original("equal.mov")
+        let changed = await scan()
+        XCTAssertEqual(changed.targets, 1)
+    }
+
     func testNewExactMatchTakesPrecedenceOverPreviousVideoRejection() async throws {
         try disk.put("a/local.mov", "above.mov")
         fake.result = PhotoKitLibrary.failure(PHPhotosError(.invalidResource))

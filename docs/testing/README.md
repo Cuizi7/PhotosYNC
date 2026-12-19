@@ -26,6 +26,14 @@ PHOTOSYNC_MEASURE_IDLE=1 xcrun xctest -XCTest PhotoSyncTests.ControllerTests/tes
   work/RewriteTests/Build/Products/Debug/PhotoSyncTests.xctest
 ```
 
+### 编辑输出回归
+
+运行 `ExactContentTests`、`LivePhotoTests`、`RecoveryTests`、`IndexTests` 和 `ScaleTests`。确认跨扩展名视频、配对标识变化、跨来源拆分与纯图库补齐均核对同版资源。不同 MOV、分属两个目标的资源和冲突不能产生整组编辑命中。重启或切换根目录后检查实际写入和历史，保留项消失后可按普通规则导入。无来源和原件命中的轮次不额外读取编辑视频。
+
+### 一次性修复的隔离验证
+
+`EditedCopyRepairTests` 使用 [独立工具](../../Tools/EditedCopyRepair/README.md) 的无图库写入部分，覆盖数据库事务、备份、暂停与个人信息保护、清单变动、回执丢失、拒绝、部分移除和重启后只补结算。XCTest 不编入命令入口或实际删除实现。只编译 Swift 源文件也可以检查入口的链接，不要运行清理脚本做测试。
+
 ### 无人值守同步回归
 
 - 新增目录时验证单轮范围、追加合并、全量截止时间和未扫描来源的提示。区分全部离线、部分离线、根目录读取超时、待系统确认和已保存待回读。旧问题仍可查，不能改变新增目录成功的标题。上一轮已保存、本轮才确认的输入只记入日志的补确认数。

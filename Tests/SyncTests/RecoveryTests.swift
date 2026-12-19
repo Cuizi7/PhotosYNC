@@ -4,6 +4,44 @@ import AppKit
 import Photos
 
 final class RecoveryTests: SyncTestCase {
+    func testEditedSkipDoesNotClaimOwnership() async throws {
+        let child = SourceFolder(try disk.directory("a/backup"))
+        try store.setSources([child])
+        let edit = try disk.secondPair(in: "render")
+        fake.add("paired.jpg", id: "keeper", paired: "paired.mov")
+        fake.items["keeper"]?.asset.edited = true
+        fake.items["keeper"]?.files[.edit] = edit.photo
+        fake.items["keeper"]?.files[.editMotion] = edit.movie
+        fake.add("above.mov", id: "video")
+        fake.items["video"]?.asset.edited = true
+        fake.items["video"]?.files[.edit] = Fixtures.original("below.mov")
+        fake.add("plain.jpg", id: "anchor")
+        _ = try disk.secondPair(in: "a/backup")
+        try disk.put("a/backup/renamed.mov", "below.mov")
+        try disk.put("a/backup/independent.mov", "equal.mov")
+        let first = await scan([child])
+        XCTAssertEqual(first.decisions["与图库编辑版内容相同"], 3)
+        XCTAssertEqual(fake.writes, [["independent.mov"]])
+        fake.items["created-0"] = nil
+        try store.setSources([source])
+        try await restart()
+        let parent = await scan()
+        XCTAssertEqual(parent.previous, 0)
+        XCTAssertEqual(parent.targets, 0)
+        XCTAssertEqual(parent.decisions["与图库编辑版内容相同"], 3)
+        XCTAssertEqual(parent.decisions["原件内容相同"], 1)
+        fake.items["keeper"] = nil
+        fake.items["video"]?.asset.edited = false
+        fake.items["video"]?.asset.revision = "2"
+        fake.items["video"]?.files[.edit] = nil
+        try await restart()
+        let unmapped = await scan()
+        XCTAssertEqual(unmapped.targets, 2)
+        XCTAssertEqual(unmapped.imported, 3)
+        XCTAssertEqual(unmapped.decisions["原件内容相同"], 1)
+        XCTAssertEqual(fake.writes.filter { $0 == ["independent.mov"] }.count, 1)
+    }
+
     func testRejectedVideoSurvivesRestartAndOnlyBlocksThatFileVersion() async throws {
         let movie = try disk.put("a/private-clip.mov", "above.mov")
         fake.result = PhotoKitLibrary.failure(PHPhotosError(.invalidResource))

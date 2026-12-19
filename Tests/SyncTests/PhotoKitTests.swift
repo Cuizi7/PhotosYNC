@@ -87,6 +87,15 @@ final class PhotoKitTests: XCTestCase {
         XCTAssertEqual(PhotoKitLibrary.roles(pair).map(\.0), [.photo, .pairedVideo])
     }
 
+    func testEditedMotionHasItsOwnUniqueRole() {
+        let roles: [PHAssetResourceType] = [.pairedVideo, .fullSizePairedVideo, .photo, .fullSizePhoto]
+        XCTAssertEqual(PhotoKitLibrary.select(.editMotion, for: .photo, in: roles), 1)
+        XCTAssertNil(PhotoKitLibrary.select(.editMotion, for: .photo, in: [.pairedVideo]))
+        XCTAssertNil(PhotoKitLibrary.select(.editMotion, for: .video, in: roles))
+        XCTAssertNil(PhotoKitLibrary.select(.editMotion, for: .photo, in: roles + [.fullSizePairedVideo]))
+        XCTAssertEqual(PhotoKitLibrary.knownSizes(for: .photo, roles: roles) { $0 == 1 ? 123 : nil }, [.editMotion: 123])
+    }
+
     func testResourceSizesRequireUniqueRolesAndKnownBytes() {
         let roles: [PHAssetResourceType] = [.fullSizePhoto, .photo, .adjustmentData, .pairedVideo, .pairedVideo]
         let sizes: [Int?] = [nil, 21, 32, 43, 54]
@@ -226,8 +235,11 @@ final class PhotoKitTests: XCTestCase {
         XCTAssertFalse(PhotoKitLibrary.safe(edited, roles: roles + [.alternatePhoto], shared: false, allowingEdits: true))
         let pending = PhotoKitLibrary.failure(PHPhotosError(.operationInterrupted))
         XCTAssertEqual(pending, .unknown)
-        guard case .rejected = PhotoKitLibrary.failure(PHPhotosError(.userCancelled)) else {
-            return XCTFail("explicit rejection should allow a retry")
+        for code: PHPhotosError.Code in [.userCancelled, .accessRestricted, .accessUserDenied, .invalidResource,
+                                          .missingResource, .changeNotSupported, .requestNotSupportedForAsset, .notEnoughSpace] {
+            guard case .rejected = PhotoKitLibrary.failure(PHPhotosError(code)) else {
+                return XCTFail("explicit rejection should be distinguished from a lost callback")
+            }
         }
     }
 }

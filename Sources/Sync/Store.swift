@@ -35,14 +35,22 @@ final class Store: @unchecked Sendable {
         }
     }
 
-    init(at url: URL, onClose: @escaping () -> Void = {}) throws {
+    enum Access { case normal, readOnly, maintenance }
+
+    init(at url: URL, access: Access = .normal, onClose: @escaping () -> Void = {}) throws {
         self.onClose = onClose
-        let fd = open(url.path + ".lock", O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK, 0o600)
-        guard fd >= 0 else { throw StorageError("不能独占同步记录，请检查目录权限或退出其他实例") }
+        let fd = access == .readOnly ? -1 : open(url.path + ".lock", O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK, 0o600)
+        guard fd >= 0 || access == .readOnly else { throw StorageError("不能独占同步记录，请检查目录权限或退出其他实例") }
         var connection: OpaquePointer?
-        guard sqlite3_open(url.path, &connection) == SQLITE_OK, let connection else {
+        let flags: Int32
+        switch access {
+        case .normal: flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        case .maintenance: flags = SQLITE_OPEN_READWRITE
+        case .readOnly: flags = SQLITE_OPEN_READONLY
+        }
+        guard sqlite3_open_v2(url.path, &connection, flags, nil) == SQLITE_OK, let connection else {
             sqlite3_close(connection)
-            close(fd)
+            if fd >= 0 { close(fd) }
             throw StorageError("打不开同步记录")
         }
         db = connection
@@ -50,7 +58,8 @@ final class Store: @unchecked Sendable {
         sqlite3_busy_timeout(db, 500)
         var version = 0
         try execute("PRAGMA user_version") { version = $0.int(0) }
-        guard version == 0 || version == 1 else { throw StorageError("无法读取数据库版本 \(version)，已保留原文件") }
+        guard version == 1 || (version == 0 && access == .normal) else { throw StorageError("无法读取数据库版本 \(version)，已保留原文件") }
+        guard access == .normal else { return }
         try execute("PRAGMA journal_mode=WAL")
         if version == 0 {
             let schema = Bundle(for: Store.self).url(forResource: "Schema", withExtension: "sql")
@@ -65,7 +74,7 @@ final class Store: @unchecked Sendable {
     deinit {
         statements.values.forEach { sqlite3_finalize($0) }
         sqlite3_close(db)
-        close(ownership)
+        if ownership >= 0 { close(ownership) }
         onClose()
     }
 

@@ -4,7 +4,7 @@ struct LibraryUnavailable: LocalizedError {
     let errorDescription: String?
 }
 
-enum Part: String, Codable { case original, edit, motion }
+enum Part: String, Codable { case original, edit, motion, editMotion }
 
 struct Asset: Identifiable, Hashable, Codable {
     let id: String
@@ -18,6 +18,8 @@ struct Asset: Identifiable, Hashable, Codable {
     var extraMotion = false
     var inUserLibrary = true
     var parts: Set<Part> = [.original]
+    // Optional so older serialized snapshots remain decodable.
+    var ambiguousEdit: Part?
     // A download may make a previously unknown size available without changing the asset.
     var resourceSizes: [Part: Int] = [:]
 
@@ -25,7 +27,8 @@ struct Asset: Identifiable, Hashable, Codable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id == rhs.id && lhs.name == rhs.name && lhs.kind == rhs.kind && lhs.revision == rhs.revision &&
         lhs.live == rhs.live && lhs.edited == rhs.edited && lhs.duration == rhs.duration &&
-        lhs.protected == rhs.protected && lhs.extraMotion == rhs.extraMotion && lhs.inUserLibrary == rhs.inUserLibrary && lhs.parts == rhs.parts
+        lhs.protected == rhs.protected && lhs.extraMotion == rhs.extraMotion && lhs.inUserLibrary == rhs.inUserLibrary && lhs.parts == rhs.parts &&
+        lhs.ambiguousEdit == rhs.ambiguousEdit
     }
 }
 

@@ -28,6 +28,12 @@ final class ScaleTests: SyncTestCase {
                 }
             }
         }
+        // A warm catalog with edited media must not fetch their rendered movies.
+        assets[17].live = true
+        assets[17].parts.formUnion([.motion, .editMotion])
+        assets[18] = Asset(id: "18", name: "clip.mov", kind: .video, revision: "1",
+                           edited: true, parts: [.original, .edit])
+        try store.saveInfo(MediaInfo(kind: .video), key: assets[18].key, part: .original, version: "1")
         let start = Date()
         do {
             let index = LibraryIndex(store, fake, encoder)

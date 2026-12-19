@@ -2,6 +2,204 @@ import XCTest
 import Photos
 
 final class LivePhotoTests: SyncTestCase {
+    private func editedLive(_ id: String = "old") throws -> (photo: URL, movie: URL) {
+        let out = try disk.secondPair(in: "edits/\(id)")
+        fake.add("paired.jpg", id: id, paired: "paired.mov")
+        fake.items[id]?.asset.edited = true
+        fake.items[id]?.files[.edit] = out.photo
+        fake.items[id]?.files[.editMotion] = out.movie
+        return out
+    }
+
+    func testEditedLiveWithNewPairIdentifier() async throws {
+        _ = try editedLive()
+        let files = try disk.secondPair(in: "a")
+        for _ in 0..<2 {
+            let result = await scan()
+            XCTAssertEqual(result.decisions["与图库编辑版内容相同"], 2)
+            XCTAssertEqual(result.targets, 0)
+            XCTAssertEqual(result.previous, 0)
+            XCTAssertEqual(result.cleanupCount, 0)
+            XCTAssertTrue(result.issues.isEmpty)
+            XCTAssertEqual(fake.physicalWrites, 0)
+            XCTAssertNil(try store.receipt(SourceFile(folder: source, url: files.movie, kind: .video)))
+            try await restart()
+        }
+    }
+
+    func testEditedLiveWithOriginalIdentitySkipsOnlyCompleteEdits() async throws {
+        let edit = try editedLive()
+        fake.items["old"]?.files[.original] = edit.photo
+        fake.items["old"]?.files[.motion] = edit.movie
+        // Preserve the identifier but change bytes, as happens after an edit.
+        let sourcePair = try disk.secondPair(in: "a")
+        for url in [sourcePair.photo, sourcePair.movie] {
+            try (Data(contentsOf: url) + Data([0])).write(to: url)
+        }
+        fake.items["old"]?.files[.edit] = sourcePair.photo
+        fake.items["old"]?.files[.editMotion] = sourcePair.movie
+        let result = await scan()
+        XCTAssertEqual(result.decisions["与图库编辑版内容相同"], 2)
+        XCTAssertEqual(fake.physicalWrites, 0)
+        XCTAssertEqual(result.cleanupCount, 0)
+    }
+
+    func testEditedLiveWithDifferentMotionStillImportsCompletePair() async throws {
+        _ = try editedLive()
+        let incoming = try disk.secondPair(in: "a")
+        try (Data(contentsOf: incoming.movie) + Data([1])).write(to: incoming.movie)
+        let result = await scan()
+        XCTAssertEqual(result.targets, 1)
+        XCTAssertEqual(result.imported, 2)
+        XCTAssertNil(result.decisions["与图库编辑版内容相同"])
+    }
+
+    func testMissingEditedMotionDoesNotBorrowOriginalMotion() async throws {
+        _ = try editedLive()
+        fake.items["old"]?.files[.editMotion] = nil
+        _ = try disk.secondPair(in: "a")
+        let result = await scan()
+        XCTAssertEqual(result.targets, 1)
+        XCTAssertEqual(result.imported, 2)
+    }
+
+    func testExactEditWithoutModelAndAmbiguousMovie() async throws {
+        _ = try editedLive()
+        let incoming = try disk.secondPair(in: "a")
+        let missing = VisualEncoder(modelURL: disk.root.appendingPathComponent("absent.mlmodelc"))
+        let result = await SyncRound(store: store, library: fake, encoder: missing).run(sources: [source])
+        XCTAssertEqual(result.decisions["与图库编辑版内容相同"], 2)
+        try FileManager.default.copyItem(at: incoming.movie, to: source.root.appendingPathComponent("extra.mov"))
+        let conflict = await scan()
+        XCTAssertEqual(conflict.conflicts, 1)
+        XCTAssertEqual(fake.physicalWrites, 0)
+    }
+
+    func testEditedLiveRequiresOneCurrentPlayableTarget() async throws {
+        _ = try editedLive()
+        _ = try disk.secondPair(in: "a")
+        fake.playback = false
+        let held = await scan()
+        XCTAssertEqual(held.targets, 0)
+        XCTAssertFalse(held.issues.isEmpty)
+        fake.playback = true
+        fake.denied["old"] = [.editMotion]
+        fake.items["old"]?.asset.revision = "2"
+        let failed = await scan()
+        XCTAssertEqual(failed.targets, 0)
+        XCTAssertTrue(failed.issues.contains { $0.stage == .library })
+        fake.denied.removeAll()
+        fake.onRead = { [weak fake] id, part in
+            if part == .editMotion { fake?.items[id]?.asset.revision = "3" }
+        }
+        let changed = await scan()
+        XCTAssertFalse(changed.issues.isEmpty)
+        XCTAssertEqual(fake.physicalWrites, 0)
+    }
+
+    func testDifferentEditedAssetsCannotJointlyCoverPair() async throws {
+        _ = try editedLive("a")
+        _ = try editedLive("b")
+        fake.items["a"]?.files[.editMotion] = Fixtures.original("paired.mov")
+        fake.items["b"]?.files[.edit] = Fixtures.original("paired.jpg")
+        _ = try disk.secondPair(in: "a")
+        let result = await scan()
+        XCTAssertEqual(result.targets, 1)
+        XCTAssertEqual(result.imported, 2)
+        XCTAssertNil(result.decisions["与图库编辑版内容相同"])
+    }
+
+    func testDeferredEditedPairAndUnrelatedSources() async throws {
+        _ = try editedLive()
+        let input = try disk.secondPair(in: "a")
+        try FileManager.default.moveItem(at: input.movie, to: other.root.appendingPathComponent("other.mov"))
+        try disk.put("b/unrelated.mov", "above.mov")
+        let result = await scan([source, other])
+        XCTAssertEqual(result.decisions["与图库编辑版内容相同"], 2)
+        XCTAssertEqual(result.processed, 3)
+        XCTAssertEqual(result.sources.map(\.skipped), [1, 1])
+        XCTAssertEqual(fake.writes, [["unrelated.mov"]])
+        XCTAssertTrue(result.issues.isEmpty)
+    }
+
+    func testLooseEditMismatchPublishesFirstSingleBeforeRoutingTheOtherHalf() async throws {
+        let edit = try editedLive()
+        let small = try smallerJPEG("paired.jpg")
+        fake.items["old"]?.files[.original] = small
+        var data = try Data(contentsOf: small)
+        let token = try XCTUnwrap(data.range(of: Data("11111111-2222-3333-4444-555555555555".utf8)))
+        data.replaceSubrange(token, with: "22222222-2222-3333-4444-555555555555".utf8)
+        try data.write(to: edit.photo)
+        fake.items["old"]?.files[.editMotion] = Fixtures.original("paired.mov")
+        fake.reportsSizes = false
+        let incoming = try disk.secondPair(in: "a/first")
+        try FileManager.default.moveItem(at: incoming.movie, to: source.root.appendingPathComponent("other.mov"))
+        let result = await scan()
+        XCTAssertTrue(result.issues.isEmpty)
+        XCTAssertEqual(result.targets, 2)
+        XCTAssertEqual(fake.writes.filter { $0.count == 1 }.count, 1)
+        XCTAssertEqual(fake.writes.filter { $0.count == 2 }.count, 1)
+    }
+
+    func testAmbiguousEditedMotionDoesNotHoldUnrelatedLive() async throws {
+        _ = try editedLive()
+        fake.items["old"]?.asset.ambiguousEdit = .editMotion
+        fake.reportsSizes = false
+        _ = try disk.livePair(in: "a/unrelated", name: "other", identifier: "33333333-2222-3333-4444-555555555555")
+        _ = try disk.secondPair(in: "a/matching")
+        let result = await scan()
+        XCTAssertEqual(fake.writes, [["other.jpg", "other.mov"]])
+        XCTAssertEqual(result.issues.map(\.stage), [.library])
+    }
+
+    func testUnmatchedLooseMovieStillRequiresItsOwnEvidence() async throws {
+        _ = try editedLive()
+        fake.items["old"]?.files[.editMotion] = Fixtures.original("paired.mov")
+        let native = try disk.secondPair(in: "native")
+        try (Data(contentsOf: native.movie) + Data([0])).write(to: native.movie)
+        fake.add("paired.jpg", id: "existing", paired: "paired.mov")
+        fake.items["existing"]?.files[.original] = native.photo
+        fake.items["existing"]?.files[.motion] = native.movie
+        let incoming = try disk.secondPair(in: "a")
+        try FileManager.default.moveItem(at: incoming.movie, to: other.root.appendingPathComponent("loose.mov"))
+        let result = await scan([source, other])
+        XCTAssertEqual(result.sources.map(\.skipped), [1, 0])
+        XCTAssertEqual(result.conflicts, 1)
+        XCTAssertEqual(fake.physicalWrites, 0)
+    }
+
+    func testSingleEditedHalfCannotClaimWholeLive() async throws {
+        let edit = try editedLive()
+        try FileManager.default.copyItem(at: edit.movie, to: source.root.appendingPathComponent("alone.mov"))
+        let result = await scan()
+        XCTAssertEqual(result.targets, 1)
+        XCTAssertEqual(result.processed, 1)
+        XCTAssertNil(result.decisions["与图库编辑版内容相同"])
+    }
+
+    func testEditedPairAlreadyInLibraryAsSinglesIsNotCreatedAgain() async throws {
+        let edit = try editedLive()
+        fake.add("paired.jpg", id: "still")
+        fake.items["still"]?.files[.original] = edit.photo
+        fake.add("paired.mov", id: "motion")
+        fake.items["motion"]?.files[.original] = edit.movie
+        let result = await scan([])
+        XCTAssertTrue(result.issues.isEmpty)
+        XCTAssertEqual(result.cleanupCount, 0)
+        XCTAssertEqual(fake.physicalWrites, 0)
+    }
+
+    func testEditedPairCompletedFromOneLibraryOriginalIsNotCreatedAgain() async throws {
+        let edit = try editedLive()
+        fake.add("paired.jpg", id: "still")
+        fake.items["still"]?.files[.original] = edit.photo
+        try FileManager.default.copyItem(at: edit.movie, to: source.root.appendingPathComponent("only.mov"))
+        let result = await scan()
+        XCTAssertEqual(result.decisions["与图库编辑版内容相同"], 1)
+        XCTAssertEqual(result.cleanupCount, 0)
+        XCTAssertEqual(fake.physicalWrites, 0)
+    }
+
     func testBlockedSourcePairAndLibraryReadFailureHaveDistinctDiagnostics() async throws {
         fake.add("paired.jpg", id: "unreadable", paired: "paired.mov")
         fake.denied["unreadable"] = [.original]

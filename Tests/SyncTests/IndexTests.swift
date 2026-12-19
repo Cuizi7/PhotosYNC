@@ -1,6 +1,36 @@
 import XCTest
 
 final class IndexTests: SyncTestCase {
+    func testEditedResourceReadsAreDemandDriven() async throws {
+        let output = try disk.secondPair(in: "edits")
+        fake.add("paired.jpg", id: "live", paired: "paired.mov")
+        fake.items["live"]?.asset.edited = true
+        fake.items["live"]?.files[.edit] = output.photo
+        fake.items["live"]?.files[.editMotion] = output.movie
+        fake.add("above.mov", id: "clip")
+        fake.items["clip"]?.asset.edited = true
+        fake.items["clip"]?.files[.edit] = Fixtures.original("below.mov")
+        func extraDownloads() -> Int {
+            fake.reads.filter { $0.1 == .editMotion || ($0.0 == "clip" && $0.1 == .edit) }.count
+        }
+        _ = await scan([])
+        XCTAssertEqual(extraDownloads(), 0)
+        try disk.put("a/original.mov", "above.mov")
+        try disk.put("a/other.mov", "missing-time.mov")
+        _ = await scan()
+        XCTAssertEqual(extraDownloads(), 0)
+        _ = try disk.secondPair(in: "a")
+        try disk.put("a/video.mov", "below.mov")
+        fake.reportsSizes = false
+        let result = await scan()
+        XCTAssertEqual(result.decisions["与图库编辑版内容相同"], 3)
+        XCTAssertEqual(extraDownloads(), 2)
+        try await restart()
+        let warm = await scan()
+        XCTAssertEqual(warm.decisions["与图库编辑版内容相同"], 3)
+        XCTAssertEqual(extraDownloads(), 2)
+    }
+
     func testFullyCachedCatalogStillReportsAllCheckedWithoutReadingOriginals() async throws {
         fake.add("plain.jpg", id: "still")
         fake.add("above.mov", id: "movie")

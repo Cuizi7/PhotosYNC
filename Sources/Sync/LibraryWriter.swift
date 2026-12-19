@@ -5,6 +5,7 @@ enum Intent: Codable {
     case create([SourceFile], MediaKind, PairRecord?, upgrade: PhotoUpgrade? = nil)
     case removal(PairRecord)
     case removals([PairRecord])
+    case editedCopyRepair(manifest: String, confirmed: Bool)
 
     var kind: PendingWrite {
         if case .create = self { return .create }
@@ -63,6 +64,7 @@ extension Store {
 
     func reject(video: SourceFile?) throws {
         try transaction {
+            try excludeRepair()
             if let video {
                 try execute("""
                     INSERT OR REPLACE INTO analysis(key,representation,kind,revision,rule)
@@ -85,8 +87,15 @@ extension Store {
         return result
     }
 
+    private func excludeRepair() throws {
+        if case .editedCopyRepair? = try pending()?.0 {
+            throw StorageError("编辑版修复尚未结算")
+        }
+    }
+
     func confirm(_ intent: Intent, id: String?) throws {
         try transaction {
+            try excludeRepair()
             switch intent {
             case let .create(files, _, record, upgrade):
                 guard let id, !id.isEmpty else { throw StorageError("等待“照片”确认目标") }
@@ -105,6 +114,7 @@ extension Store {
                     pair.target = id
                     try save(pair)
                 }
+            case .editedCopyRepair: throw StorageError("仅可由修复工具结算")
             case .removal(let pair): try confirmRemoval([pair])
             case .removals(let pairs): try confirmRemoval(pairs)
             }

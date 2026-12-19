@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.photosync.edited-copy-repair</string>
+<key>CFBundleName</key><string>PhotosYNC 编辑版核对</string>
+<key>NSPhotoLibraryUsageDescription</key><string>核对指定的 129 组编辑版副本。仅在你明确发起清理时移除已核实的后导入副本，保留原项目和编辑历史。</string>
+</dict></plist>

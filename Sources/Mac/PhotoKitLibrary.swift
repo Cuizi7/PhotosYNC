@@ -115,6 +115,10 @@ final class PhotoKitLibrary: PhotoLibrary {
         var parts: Set<Part> = [.original]
         if roles.contains(kind == .photo ? .fullSizePhoto : .fullSizeVideo) { parts.insert(.edit) }
         if roles.contains(.pairedVideo) { parts.insert(.motion) }
+        if kind == .photo && roles.contains(.fullSizePairedVideo) { parts.insert(.editMotion) }
+        let ambiguous = [Part.edit, .editMotion].first {
+            parts.contains($0) && Self.select($0, for: kind, in: roles) == nil
+        }
         var sizes = [Part: Int]()
         if #available(macOS 27, *) {
             sizes = Self.knownSizes(for: kind, roles: roles) { resources[$0].dataSize }
@@ -123,7 +127,7 @@ final class PhotoKitLibrary: PhotoLibrary {
                      kind: kind, revision: revision, live: live, edited: asset.hasAdjustments,
                      duration: asset.duration, protected: asset.sourceType != .typeUserLibrary || asset.burstIdentifier != nil,
                      extraMotion: !live && roles.contains(.pairedVideo), inUserLibrary: asset.sourceType == .typeUserLibrary,
-                     parts: parts, resourceSizes: sizes)
+                     parts: parts, ambiguousEdit: ambiguous, resourceSizes: sizes)
     }
 
     private func filename(_ resource: PHAssetResource) -> String {
@@ -136,9 +140,9 @@ final class PhotoKitLibrary: PhotoLibrary {
         switch part {
         case .original: role = kind == .photo ? .photo : .video
         case .edit: role = kind == .photo ? .fullSizePhoto : .fullSizeVideo
-        case .motion:
+        case .motion, .editMotion:
             guard kind == .photo else { return nil }
-            role = .pairedVideo
+            role = part == .motion ? .pairedVideo : .fullSizePairedVideo
         }
         let found = roles.indices.filter { roles[$0] == role }
         return found.count == 1 ? found[0] : nil
@@ -146,7 +150,7 @@ final class PhotoKitLibrary: PhotoLibrary {
 
     static func knownSizes(for kind: MediaKind, roles: [PHAssetResourceType], bytes: (Int) -> Int?) -> [Part: Int] {
         var sizes = [Part: Int]()
-        for part in [Part.original, .edit, .motion] {
+        for part in [Part.original, .edit, .motion, .editMotion] {
             if let index = select(part, for: kind, in: roles), let size = bytes(index) {
                 sizes[part] = size
             }

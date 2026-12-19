@@ -1,6 +1,6 @@
 import Foundation
 
-enum PairDecision { case ordinary, resolved, deferUntilEnd, blocked }
+enum PairDecision { case ordinary([Candidate]), resolved, deferUntilEnd, blocked }
 struct PairGroup {
     let id: String
     let inputs: [Candidate]
@@ -28,7 +28,7 @@ struct LivePhoto {
     private var verification: LivePhotoVerification { LivePhotoVerification(index: index) }
 
     func resolve(_ inputs: [Candidate]) async throws -> PairDecision {
-        guard let id = inputs.first?.info.liveID else { return .ordinary }
+        guard let id = inputs.first?.info.liveID else { return .ordinary(inputs) }
         let members = index.members(of: id)
         let native = members.filter(\.live)
         let known = try index.store.pair(id)
@@ -44,6 +44,7 @@ struct LivePhoto {
                     try onSkip(inputs, "原件内容相同")
                     return .resolved
                 }
+                if let decision = try await editedPair(id, inputs) { return decision }
                 if native.count > 1 || Set(inputs.map(\.info.kind)).count == 2 { return .deferUntilEnd }
                 guard target.inUserLibrary, !target.protected, known == nil || known?.target == target.id else { return .blocked }
                 return try await reuse(target, id: id, inputs: inputs, known: known)
@@ -54,11 +55,54 @@ struct LivePhoto {
             }
         }
         let kinds = Set(inputs.map(\.info.kind) + members.map(\.kind))
-        if kinds.count < 2 { return .ordinary }
+        if kinds.count < 2 { return .ordinary(inputs) }
         guard known == nil, !index.hasUnknownNative else { return .blocked }
+        if let decision = try await editedPair(id, inputs) { return decision }
         if !members.isEmpty { return .deferUntilEnd }
         try await create(id, inputs, [])
         return .resolved
+    }
+
+    // The directories still own these loose halves. Only an exact match may
+    // consume both here. Otherwise each must pass its original checks.
+    func coveredLoosePair(_ id: String, _ inputs: [Candidate]) async throws -> Bool {
+        guard !index.hasUnknownNative else { return false }
+        if let known = try index.store.pair(id), known.status == .deleted || index.assets[known.target] == nil {
+            return false
+        }
+        if try await exactTarget(inputs, among: natives(id)) {
+            for input in inputs { try await read(input.file, writer.reads.validate) }
+            try index.check()
+            try onSkip(inputs, "原件内容相同")
+            return true
+        }
+        return try await editedPair(id, inputs) != nil
+    }
+
+    // Resolve whole source sets before they compete for an original pairing.
+    private func editedPair(_ id: String, _ inputs: [Candidate]) async throws -> PairDecision? {
+        guard !index.editedCandidates(id).isEmpty else { return nil }
+        let stills = inputs.filter { $0.file.kind == .photo }
+        let movies = inputs.filter { $0.file.kind == .video }
+        guard movies.count == 1, let movie = movies.first,
+              let representative = representativeStill(stills), let photo = representative.analysis.content else { return nil }
+        let motion: ContentID
+        if let saved = movie.analysis.content { motion = saved }
+        else { motion = try await content(of: movie.file) }
+        guard try await index.matchesEditedLive(id, photo: photo, motion: motion) else { return nil }
+        let covered = stills.filter { $0.analysis.content == photo } + [movie]
+        try await skipEdited(covered)
+        let remaining = stills.filter { $0.analysis.content != photo }
+        return remaining.isEmpty ? .resolved : .ordinary(remaining)
+    }
+
+    private func skipEdited(_ inputs: [Candidate]) async throws {
+        for input in inputs {
+            try index.check()
+            try await read(input.file, writer.reads.validate)
+        }
+        try index.check()
+        if !inputs.isEmpty { try onSkip(inputs, EditedInput.skipReason) }
     }
 
     private func exactTarget(_ inputs: [Candidate], among natives: [Asset]) async throws -> Bool {
@@ -249,7 +293,7 @@ struct LivePhoto {
         let best = selection.best
         guard groups.contains(where: \.complete) else {
             let prior = known?.target == best.asset.id ? known : nil
-            if try await reuse(best.asset, id: id, inputs: sources, known: prior, verified: best) == .blocked {
+            if case .blocked = try await reuse(best.asset, id: id, inputs: sources, known: prior, verified: best) {
                 throw pairConflict(groups, "独立来源与保留的实况原件不匹配")
             }
             return selection
@@ -298,7 +342,7 @@ struct LivePhoto {
                 try await create(id, inputs, [])
                 copies = complete.flatMap(\.inputs).filter { source in !inputs.contains { $0.file == source.file } }
             } else {
-                try await create(id, sources, singles)
+                guard try await create(id, sources, singles) else { return nil }
             }
             record = try index.store.pair(id)
             targets = natives(id)
@@ -393,7 +437,8 @@ struct LivePhoto {
         return (Resource(file.file.url), file.info)
     }
 
-    private func create(_ id: String, _ sources: [Candidate], _ old: [Asset], replacing: NativeSnapshot? = nil) async throws {
+    @discardableResult
+    private func create(_ id: String, _ sources: [Candidate], _ old: [Asset], replacing: NativeSnapshot? = nil) async throws -> Bool {
         let photos = sources.filter { $0.info.kind == .photo }
         let videos = sources.filter { $0.info.kind == .video }
         guard videos.count <= 1 else { throw SyncProblem("同一配对有多个视频", code: .pairConflict) }
@@ -408,6 +453,22 @@ struct LivePhoto {
         var movieContent = videos.first?.analysis.content
         if let movie = videos.first, movieContent == nil {
             movieContent = try await content(of: movie.file)
+        }
+        // For completion using existing singles, compare the actual two resources.
+        // Both components have already been checked against any inputs supplied.
+        if !old.isEmpty, !index.editedCandidates(id).isEmpty {
+            let stillID = try representative?.analysis.content ?? photo.contentID()
+            let motionID = try movieContent ?? video.contentID()
+            if try await index.matchesEditedLive(id, photo: stillID, motion: motionID) {
+                for asset in old {
+                    guard try await index.library.lookup(asset.id) == asset else {
+                        throw SyncProblem("图库原件已变化，等待重新核对", code: .unverified)
+                    }
+                }
+                try await skipEdited(inputs)
+                try await skipCopies(copies)
+                return false
+            }
         }
         let members = index.members(of: id).map { replacing?.assets[$0.id] ?? $0 }
         let edited = members.filter { $0.edited && $0.kind == .photo }.map(\.id)
@@ -429,5 +490,6 @@ struct LivePhoto {
         let motionContent = oldMovie.flatMap { index.signature($0, .original) } ?? movieContent
         try index.register(target, analysis: analysis, motion: motionContent, motionSize: movie?.file.byteCount)
         try await skipCopies(copies)
+        return true
     }
 }

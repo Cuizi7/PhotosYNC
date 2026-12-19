@@ -44,6 +44,7 @@ final class SyncLog: @unchecked Sendable {
         }
         let inputs: Int, retired: Int
         switch intent {
+        case .editedCopyRepair: return
         case .create(let files, _, _, _): (inputs, retired) = (files.count, 0)
         case .removal(let record): (inputs, retired) = (0, record.members.count)
         case .removals(let records): (inputs, retired) = (0, records.reduce(0) { $0 + $1.members.count })

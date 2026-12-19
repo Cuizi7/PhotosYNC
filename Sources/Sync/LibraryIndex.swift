@@ -95,6 +95,8 @@ final class LibraryIndex {
     // motion are expensive, so only stream them for compatible source lengths.
     let exactPhotos = PhotoContentIndex()
     private var movies = VideoOriginals()
+    private var editedVideos = [Int?: [Asset]]()
+    private var editedLives = [String?: [Asset]]()
     private var signatures = [String: [Part: ContentID]]()
     private var unavailable = [MediaKind: Set<Int?>]()
 
@@ -184,6 +186,11 @@ final class LibraryIndex {
         for asset in catalog {
             try check()
             assets[asset.id] = asset
+            if asset.kind == .video, asset.inUserLibrary, asset.edited, asset.parts.contains(.edit) {
+                let saved = try store.cached(asset.key, part: .edit, version: asset.revision)
+                let size = asset.ambiguousEdit == .edit ? nil : asset.resourceSizes[.edit] ?? saved.content?.byteCount
+                editedVideos[size, default: []].append(asset)
+            }
             var needs = [Part]()
             if asset.parts.contains(.motion) {
                 let part = Part.motion
@@ -241,6 +248,13 @@ final class LibraryIndex {
             if !failures.isEmpty { status.recordLibraryIssues(failures) }
             status.checked += 1
             report(status)
+        }
+        // An edited identifier narrows candidates only. Never make it a native group member.
+        for asset in catalog where asset.live && asset.inUserLibrary && asset.edited &&
+                asset.parts.isSuperset(of: [.edit, .editMotion]) {
+            try check()
+            let edit = try store.cached(asset.key, part: .edit, version: asset.revision)
+            editedLives[asset.ambiguousEdit == .edit ? nil : edit.info?.liveID, default: []].append(asset)
         }
         // Photos can return the first filename used for identical video bytes.
         // Keep the successful source name even when that target is still visible.
@@ -455,6 +469,52 @@ final class LibraryIndex {
         if analysis.print != nil || analysis.visualChecked {
             try store.savePrint(analysis.print, key: asset.key, part: .original, version: asset.revision)
         }
+    }
+
+    func editedCandidates(_ identity: String) -> [Asset] {
+        (editedLives[identity] ?? []) + (editedLives[nil] ?? [])
+    }
+
+    func matchesEditedLive(_ identity: String, photo: ContentID, motion: ContentID) async throws -> Bool {
+        let matcher = EditedOutputs(library: library, check: check)
+        let input = EditedInput.live(identity: identity, photo: photo, motion: motion)
+        return try await matcher.match(input, among: editedCandidates(identity), read: editedContent) != nil
+    }
+
+    func matchesEditedVideo(_ content: ContentID) async throws -> Bool {
+        let sized = editedVideos[content.byteCount] ?? []
+        let unknown = editedVideos[nil] ?? []
+        let matcher = EditedOutputs(library: library, check: check)
+        let unmeasured = Set(unknown.map(\.id))
+        var measured = Set<String>()
+        defer {
+            if !measured.isEmpty {
+                editedVideos[nil] = unknown.filter { !measured.contains($0.id) }
+            }
+        }
+        return try await matcher.match(.video(content), among: sized + unknown) { asset, part in
+            let id = try await self.editedContent(asset, part)
+            if asset.revision != nil, unmeasured.contains(asset.id) {
+                self.editedVideos[id.byteCount, default: []].append(asset)
+                measured.insert(asset.id)
+            }
+            return id
+        } != nil
+    }
+
+    private func editedContent(_ asset: Asset, _ part: Part) async throws -> ContentID {
+        let saved = try store.cached(asset.key, part: part, version: asset.revision)
+        if let content = saved.content { return content }
+        try check()
+        let content = try await library.contentID(asset, part: part)
+        try check()
+        guard try await library.lookup(asset.id) == asset,
+              asset.resourceSizes[part].map({ $0 == content.byteCount }) ?? true else {
+            throw SyncProblem("图库编辑版本已变化", code: .unverified)
+        }
+        try check()
+        try store.saveContent(content, key: asset.key, part: part, version: asset.revision)
+        return content
     }
 
     func matchesVideo(_ input: Candidate) -> Bool {

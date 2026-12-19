@@ -51,6 +51,7 @@ final class SyncRound {
     }
     private var progress = RoundResult()
     private var waiting = [PairGroup]()
+    private var looseEdits = [String: [[Candidate]]]()
 
     func run(sources: [SourceFolder], report: (RoundResult) -> Void = { _ in }) async -> RoundResult {
         report(progress)
@@ -100,6 +101,7 @@ final class SyncRound {
             try check()
             progress.stage = .completion
             report(progress)
+            try await finishLooseEdits(report: report)
             var result = try await live.finish(waiting, holding: { identity, groups in
                 self.heldPairs.contains(identity) || groups.contains { group in
                     group.inputs.contains { self.stopped($0.file) }
@@ -263,29 +265,71 @@ final class SyncRound {
             if let id = group.first?.info.liveID, heldPairs.contains(id) { continue }
             if group.contains(where: \.needsModel) { index.modelFailed() }
             progress.sources[slot].processed += group.count
-            do {
-                switch try await live.resolve(group) {
-                case .ordinary:
-                    for input in group {
-                        if index.contains(input) { try skip([input], reason: "原件内容相同") }
-                        else { ordinary.append(input) }
-                    }
-                case .resolved: break
-                case .deferUntilEnd:
-                    if let id = group.first?.info.liveID { waiting.append(PairGroup(id: id, inputs: group)) }
-                case .blocked:
-                    let unknown = index.hasUnknownNative
-                    progress.record(Issue(stage: .verify, path: group[0].file.fileKey,
-                        reason: unknown ? "等待核对已有实况照片" : "实况照片的版本或原件存在冲突",
-                        code: unknown ? .unverified : .pairConflict, sourceID: group[0].file.sourceID))
-                }
-            } catch {
-                try await handle(error, file: group[0].file)
-                if progress.sources[slot].stopped, let id = group.first?.info.liveID { heldPairs.insert(id) }
+            if let id = group.first?.info.liveID, Set(group.map(\.info.kind)).count == 1,
+               index.editedCandidates(id).contains(where: { asset in
+                   group.contains { item in
+                       let part: Part = item.file.kind == .photo ? .edit : .editMotion
+                       return asset.resourceSizes[part].map { $0 == item.file.byteCount } ?? true
+                   }
+               }) {
+                looseEdits[id, default: []].append(group)
+                continue
             }
+            try await route(group, ordinary: &ordinary)
         }
 
         try await importReady(ordinary, report: report)
+    }
+
+    // Only one unambiguous loose pair can be joined across directories. Route
+    // everything else through the normal single-file or conflict rules.
+    private func finishLooseEdits(report: (RoundResult) -> Void) async throws {
+        for id in looseEdits.keys.sorted() {
+            guard let groups = looseEdits[id], !heldPairs.contains(id) else { continue }
+            let inputs = groups.flatMap { $0 }
+            guard !inputs.contains(where: { stopped($0.file) }) else { continue }
+            let unique = inputs.count == 2 && inputs.first?.file.kind != inputs.last?.file.kind
+            if unique {
+                do {
+                    if try await live.coveredLoosePair(id, inputs) { continue }
+                } catch {
+                    try await handle(error, file: inputs[0].file)
+                    heldPairs.insert(id)
+                    continue
+                }
+            }
+            for group in groups {
+                try check()
+                if heldPairs.contains(id) || inputs.contains(where: { stopped($0.file) }) { break }
+                // A saved first half must be visible to the next directory's resolution.
+                var ordinary = [Candidate]()
+                try await route(group, ordinary: &ordinary)
+                try await importReady(ordinary, report: report)
+            }
+        }
+    }
+
+    private func route(_ group: [Candidate], ordinary: inout [Candidate]) async throws {
+        do {
+            switch try await live.resolve(group) {
+            case .ordinary(let singles):
+                for input in singles {
+                    if index.contains(input) { try skip([input], reason: "原件内容相同") }
+                    else { ordinary.append(input) }
+                }
+            case .resolved: break
+            case .deferUntilEnd:
+                if let id = group.first?.info.liveID { waiting.append(PairGroup(id: id, inputs: group)) }
+            case .blocked:
+                let unknown = index.hasUnknownNative
+                progress.record(Issue(stage: .verify, path: group[0].file.fileKey,
+                    reason: unknown ? "等待核对已有实况照片" : "实况照片的版本或原件存在冲突",
+                    code: unknown ? .unverified : .pairConflict, sourceID: group[0].file.sourceID))
+            }
+        } catch {
+            try await handle(error, file: group[0].file)
+            if group.contains(where: { stopped($0.file) }), let id = group.first?.info.liveID { heldPairs.insert(id) }
+        }
     }
 
     // Index changes are serialized here. Each video needs at most one track
@@ -389,6 +433,13 @@ final class SyncRound {
                 catch { try await readFailure(error, file: file); continue }
             }
             do {
+                if file.kind == .video, let id = input.analysis.content, try await index.matchesEditedVideo(id) {
+                    do { try await reads.validate(file) }
+                    catch { try await readFailure(error, file: file); continue }
+                    try check()
+                    try skip([input], reason: EditedInput.skipReason)
+                    continue
+                }
                 let resource = Resource(file.url)
                 let upload = Import(files: [file], photo: file.kind == .photo ? resource : nil,
                                     video: file.kind == .video ? resource : nil,
