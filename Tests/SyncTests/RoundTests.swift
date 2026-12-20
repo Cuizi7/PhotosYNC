@@ -498,7 +498,7 @@ final class RoundTests: SyncTestCase {
         XCTAssertTrue(fake.writes.isEmpty)
     }
 
-    func testSuccessfulImportAndVisualSkipHaveDifferentLifetimes() async throws {
+    func testRepeatedDuplicateSkipsSurviveDeletionWithoutBecomingReceipts() async throws {
         fake.add("plain.jpg", id: "external")
         try disk.put("a/first.jpg")
         try disk.put("a/second.jpg")
@@ -506,13 +506,15 @@ final class RoundTests: SyncTestCase {
         XCTAssertEqual(skipped.skipped, 2)
         fake.items.removeAll()
         let nowMissing = await scan()
-        XCTAssertEqual(nowMissing.imported, 1)
-        XCTAssertEqual(nowMissing.skipped, 1)
+        XCTAssertEqual(nowMissing.imported, 0)
+        XCTAssertEqual(nowMissing.skipped, 2)
         fake.items.removeAll()
         try await restart()
         let next = await scan()
         XCTAssertEqual(next.imported, 0)
-        XCTAssertEqual(fake.physicalWrites, 1)
+        XCTAssertEqual(next.previous, 0)
+        XCTAssertEqual(next.skipped, 2)
+        XCTAssertEqual(fake.physicalWrites, 0)
     }
 
     func testChangedImportedFileReportsSkipWithoutWaitingOrReimporting() async throws {

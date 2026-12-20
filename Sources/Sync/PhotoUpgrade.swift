@@ -21,7 +21,7 @@ struct PhotoUpgradeReview {
         guard input.file.kind == .photo, input.info.liveID == nil, let winner = input.analysis.content else { return nil }
         var old = [String: ContentID]()
         for id in ids {
-            guard let asset = index.assets[id], asset.isStandalonePhoto,
+            guard let asset = index.currentAsset(id), asset.isStandalonePhoto,
                   let content = index.signature(asset, .original), content != winner,
                   let info = try index.store.cached(asset.key, part: .original, version: asset.revision).info,
                   info.liveID == nil else { continue }
@@ -57,7 +57,7 @@ struct PhotoUpgradeReview {
     func append(to result: inout CleanupSummary) async throws {
         var groups = [(PhotoQuality, CleanupGroup)]()
         for (id, var upgrade) in try index.store.upgrades() {
-            guard let listed = index.assets[id] else { continue }
+            guard let listed = index.currentAsset(id) else { continue }
             do {
                 guard let target = try await index.reviewAsset(listed), target.isStandalonePhoto else { continue }
                 let reread = target != listed || upgrade.verifiedRevision != target.revision
@@ -69,7 +69,7 @@ struct PhotoUpgradeReview {
                 var details = [id: PhotoDetail(winner, bytes: upgrade.winner.byteCount)]
                 var old = [Asset]()
                 for key in upgrade.old.keys.sorted() {
-                    guard let prior = index.assets[key], key != id,
+                    guard let prior = index.currentAsset(key), key != id,
                           let content = upgrade.old[key] else { continue }
                     do {
                         guard let asset = try await index.reviewAsset(prior), asset.isStandalonePhoto,
@@ -79,6 +79,7 @@ struct PhotoUpgradeReview {
                         old.append(asset)
                         details[key] = PhotoDetail(copy, bytes: content.byteCount)
                     } catch is StaleAsset {
+                        index.changes.deferDecision()
                         continue
                     } catch {
                         try SyncInterrupted.propagate(error)
@@ -90,6 +91,7 @@ struct PhotoUpgradeReview {
                 let quality = PhotoQuality(winner, edited: target.edited, bytes: upgrade.winner.byteCount)
                 groups.append((quality, CleanupGroup(target: target, old: old, evidence: .photo(upgrade, details: details))))
             } catch is StaleAsset {
+                index.changes.deferDecision()
                 continue
             } catch {
                 try SyncInterrupted.propagate(error)

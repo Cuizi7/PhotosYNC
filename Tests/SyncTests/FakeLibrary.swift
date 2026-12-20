@@ -63,7 +63,10 @@ final class FakeLibrary: PhotoLibrary {
         return items.values.map { item in
             var asset = item.asset
             if reportsSizes {
-                asset.resourceSizes = item.files.compactMapValues { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }
+                // The fixture URL can retain the size from before an atomic replacement.
+                asset.resourceSizes = item.files.compactMapValues { url in
+                    (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue
+                }
             }
             return asset
         }.sorted { $0.id < $1.id }
@@ -74,7 +77,11 @@ final class FakeLibrary: PhotoLibrary {
             for (id, files) in originals where items[id]?.files != files { throw StaleAsset() }
         }
     }
-    func lookup(_ id: String) async throws -> Asset? { items[id]?.asset }
+    var beforeLookup: ((String) -> Void)?
+    func lookup(_ id: String) async throws -> Asset? {
+        beforeLookup?(id)
+        return items[id]?.asset
+    }
     func playable(_ asset: Asset) async throws -> Bool {
         try onPlayback?()
         return playback

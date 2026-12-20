@@ -3,9 +3,7 @@ import Foundation
 // Only durable identities cross a restart. Never persist a temporary URL.
 enum Intent: Codable {
     case create([SourceFile], MediaKind, PairRecord?, upgrade: PhotoUpgrade? = nil)
-    case removal(PairRecord)
-    case removals([PairRecord])
-    case editedCopyRepair(manifest: String, confirmed: Bool)
+    case removals([Removal])
 
     var kind: PendingWrite {
         if case .create = self { return .create }
@@ -31,19 +29,26 @@ enum Intent: Codable {
             }
             self = .create(item.files, item.photo == nil ? .video : .photo, pair, upgrade: item.upgrade)
         case .remove(let groups, _, _):
-            self = .removals(groups.map(Self.removalRecord))
+            self = .removals(groups.map(Removal.init))
         }
     }
 
-    // Keep the v1 pending JSON readable by earlier builds. Only the IDs that the
-    // user reviewed are settled, even if other originals were also matched.
-    private static func removalRecord(_ group: CleanupGroup) -> PairRecord {
-        switch group.evidence {
-        case .live(let pair, _, _): return pair
-        case .photo(let upgrade, let details):
-            let ids = group.old.map(\.id)
-            return PairRecord(identity: "photo:" + group.target.id, target: group.target.id, members: ids,
-                              audio: false, status: .verify, candidateIDs: ids, details: details, upgrade: upgrade)
+    struct Removal: Codable {
+        enum Evidence: Codable {
+            case live(PairRecord)
+            case photo(PhotoUpgrade)
+        }
+        let target: Asset
+        let members: [String]
+        let evidence: Evidence
+
+        init(_ group: CleanupGroup) {
+            target = group.target
+            members = group.old.map(\.id)
+            switch group.evidence {
+            case .live(let pair, _, _): evidence = .live(pair)
+            case .photo(let upgrade, _): evidence = .photo(upgrade)
+            }
         }
     }
 }
@@ -64,7 +69,6 @@ extension Store {
 
     func reject(video: SourceFile?) throws {
         try transaction {
-            try excludeRepair()
             if let video {
                 try execute("""
                     INSERT OR REPLACE INTO analysis(key,representation,kind,revision,rule)
@@ -87,54 +91,47 @@ extension Store {
         return result
     }
 
-    private func excludeRepair() throws {
-        if case .editedCopyRepair? = try pending()?.0 {
-            throw StorageError("编辑版修复尚未结算")
-        }
-    }
-
-    func confirm(_ intent: Intent, id: String?) throws {
+    func confirm(_ intent: Intent, id: String?, asset: Asset? = nil) throws {
         try transaction {
-            try excludeRepair()
             switch intent {
             case let .create(files, _, record, upgrade):
                 guard let id, !id.isEmpty else { throw StorageError("等待“照片”确认目标") }
                 for file in files {
-                    try execute("""
-                        INSERT INTO files VALUES(?,?,?,NULL,?,?)
-                        ON CONFLICT DO UPDATE SET successID=excluded.successID,successStamp=excluded.successStamp,
-                            stamp=excluded.stamp,skipReason=NULL WHERE successID IS NULL
-                        """, [.text(file.sourceID), .text(file.relativePath), .text(file.stamp), .text(id), .text(file.stamp)])
+                    let role: FileRole = file.kind == .photo ? .still : (record == nil ? .video : .motion)
+                    try saveLink(FileLink(path: file.fileKey, stamp: file.stamp, target: id, role: role,
+                                          basis: .imported, content: nil, identity: record?.identity))
                     if file.kind == .video {
                         try execute("DELETE FROM analysis WHERE key=? AND kind='videoRejection'", [.text(file.fileKey)])
                     }
                 }
+                if let asset { try saveLinkedAsset(asset) }
                 if let upgrade { try saveUpgrade(upgrade, target: id) }
                 if var pair = record {
                     pair.target = id
                     try save(pair)
                 }
-            case .editedCopyRepair: throw StorageError("仅可由修复工具结算")
-            case .removal(let pair): try confirmRemoval([pair])
             case .removals(let pairs): try confirmRemoval(pairs)
             }
             try execute("DELETE FROM pending")
         }
     }
 
-    private func confirmRemoval(_ pairs: [PairRecord]) throws {
-        for var pair in pairs {
-            if var upgrade = pair.upgrade {
-                for id in pair.members { upgrade.old[id] = nil }
-                try saveUpgrade(upgrade, target: pair.target)
-            } else {
+    private func confirmRemoval(_ removals: [Intent.Removal]) throws {
+        for removal in removals {
+            for id in removal.members { try transferLinks(from: id, to: removal.target.id) }
+            try saveLinkedAsset(removal.target)
+            switch removal.evidence {
+            case .photo(var upgrade):
+                for id in removal.members { upgrade.old[id] = nil }
+                try saveUpgrade(upgrade, target: removal.target.id)
+            case .live(var pair):
                 pair.confirmRemoval()
                 try save(pair)
             }
         }
         if let sample = try setting("catalogIDs") {
-            let retained = Set(sample.components(separatedBy: "\n")).subtracting(pairs.flatMap(\.members))
-            try set("catalogIDs", retained.union(pairs.map(\.target)).prefix(16).joined(separator: "\n"))
+            let retained = Set(sample.components(separatedBy: "\n")).subtracting(removals.flatMap(\.members))
+            try set("catalogIDs", retained.union(removals.map(\.target.id)).prefix(16).joined(separator: "\n"))
         }
     }
 }
@@ -190,6 +187,7 @@ final class LibraryWriter {
                 catch { throw SyncInterrupted.libraryChanged(Issue(stage: .read, file: file, error: error)) }
             }
             try store.transaction {
+                try store.saveLinkedAsset(target)
                 for file in upload.files {
                     try store.confirmContent(file.fileKey, version: file.stamp)
                 }
@@ -262,10 +260,10 @@ final class LibraryWriter {
         defer { store.releaseWrite() }
         guard let (intent, placeholder) = try store.pending() else { return true }
         guard case let .create(files, kind, pair, _) = intent, let placeholder,
-              assets.contains(where: { $0.id == placeholder && $0.kind == kind && $0.live == (pair != nil) }) else {
+              let target = assets.first(where: { $0.id == placeholder && $0.kind == kind && $0.live == (pair != nil) }) else {
             return false
         }
-        try store.confirm(intent, id: placeholder)
+        try store.confirm(intent, id: placeholder, asset: target)
         recovered += files.count
         return true
     }

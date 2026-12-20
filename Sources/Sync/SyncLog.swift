@@ -18,6 +18,9 @@ final class SyncLog: @unchecked Sendable {
         }
         var event: [String: Any] = [
             "timestamp": ISO8601DateFormatter().string(from: Date()),
+            "libraryChanges": ["refreshed": result.libraryChanges.refreshed,
+                               "disappeared": result.libraryChanges.disappeared,
+                               "deferred": result.libraryChanges.deferred],
             "round": round, "seconds": elapsed, "state": result.phase.rawValue,
             "event": "round", "trigger": trigger.rawValue, "sources": sources,
             "checked": result.checked, "processed": result.processed, "imported": result.imported,
@@ -44,9 +47,7 @@ final class SyncLog: @unchecked Sendable {
         }
         let inputs: Int, retired: Int
         switch intent {
-        case .editedCopyRepair: return
         case .create(let files, _, _, _): (inputs, retired) = (files.count, 0)
-        case .removal(let record): (inputs, retired) = (0, record.members.count)
         case .removals(let records): (inputs, retired) = (0, records.reduce(0) { $0 + $1.members.count })
         }
         var event: [String: Any] = [

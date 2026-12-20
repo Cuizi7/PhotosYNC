@@ -44,9 +44,11 @@ final class SyncRound {
     }
 
     private var roots = [SourceFolder]()
+    private(set) var observed = [String: String]()
+    private(set) var didCompleteScan = false
     private var sourceOrder = [String: Int]()
     private lazy var live = LivePhoto(index: index, writer: writer, analyzer: analyzer, sourceOrder: sourceOrder) { [unowned self] in
-        try self.skip($0, reason: $1)
+        self.countSkips($0.map(\.file), reason: $1)
     }
     private var progress = RoundResult()
 
@@ -105,9 +107,12 @@ final class SyncRound {
                 report(self.progress)
             })
             try await PhotoUpgradeReview(index: index).append(to: &result)
+            progress.relationships = try relationshipPresence()
             progress.cleanup = result.cleanup
             progress.addIssues(result.issues)
             try check()
+            progress.libraryChanges = index.changes.summary
+            didCompleteScan = true
             progress.finishScan(modelAvailable: index.modelAvailable, otherSourcesOffline: otherSourcesOffline)
         } catch is CancellationError {
             progress.phase = .paused
@@ -211,7 +216,30 @@ final class SyncRound {
         }
     }
 
+    private func relationshipPresence() throws -> [String: RelationshipPresence] {
+        let completed = Set(progress.sources.filter { $0.state == .finished }.map(\.sourceID))
+        let allEnabled = try store.sources().filter(\.enabled).allSatisfy { completed.contains($0.id) }
+        let complete = allEnabled && progress.sources.allSatisfy { $0.state == .finished } &&
+            !progress.issues.contains { $0.stage == .directory || ($0.sourceID != nil && $0.retryable) }
+        let prefixes = completed.map { $0 == "/" ? "/" : $0 + "/" }
+        var result = [String: RelationshipPresence]()
+        try store.execute("SELECT target,path,stamp FROM links") { row in
+            guard let id = row.text(0), let path = row.text(1), let stamp = row.text(2) else { return }
+            var presence = result[id] ?? RelationshipPresence(
+                photos: index.presence(of: id), disk: .missing)
+            if observed[path] == stamp {
+                presence.disk = .present
+            } else if presence.disk != .present &&
+                       (!complete || observed[path] != nil || !prefixes.contains(where: path.hasPrefix)) {
+                presence.disk = .unknown
+            }
+            result[id] = presence
+        }
+        return result
+    }
+
     private func record(_ batch: FolderBatch, slot: Int) {
+        observed.merge(batch.observations) { _, new in new }
         progress.sources[slot].discovered += batch.discovered
         progress.sources[slot].processed += batch.processed
         progress.sources[slot].previous += batch.previous
@@ -274,14 +302,17 @@ final class SyncRound {
             progress.sources[slot].processed += 1
             try await recordFailures([issue])
         }
-        func unresolved(_ file: SourceFile, _ mode: LibraryIndex.MovieCheck) async throws -> Bool {
+        func unresolved(_ file: SourceFile, _ mode: LibraryIndex.MovieCheck, parserIssue: Issue? = nil) async throws -> Bool {
             guard !progress.sources[slot].stopped else { return true }
             do {
                 guard let id = try await compareMovie(file, check: mode, report: report),
-                      index.isOrdinaryVideo(id) else { return true }
-                try await reads.validate(file)
-                try check()
-                try skip(file, reason: .original)
+                      index.isOrdinaryVideo(id), let match = index.exactMatch(file, content: id) else { return true }
+                try await associate(file, content: id, match: match)
+                progress.sources[slot].processed += 1
+            } catch is StaleAsset {
+                try scan.noteFailure(file)
+                if let parserIssue { progress.record(parserIssue) }
+                index.changes.deferDecision()
                 progress.sources[slot].processed += 1
             } catch {
                 try SyncInterrupted.propagate(error)
@@ -297,7 +328,7 @@ final class SyncRound {
         for (file, issue) in batch.unreadableMovies {
             // Losing the source prevents further comparisons, but cannot
             // erase a parser failure that has already occurred.
-            if try await unresolved(file, .original) { try await fail(file, issue) }
+            if try await unresolved(file, .original, parserIssue: issue) { try await fail(file, issue) }
             else if progress.sources[slot].stopped { progress.record(issue) }
         }
         return tracks
@@ -321,13 +352,15 @@ final class SyncRound {
         for input in inputs {
             try check()
             guard live.canProcess(input, stopped: stopped(input.file)) else { continue }
-            if index.contains(input) { try skip(input.file, reason: .original) }
-            else { unmatched.append(input) }
+            if let match = index.exactMatch(input.file, content: input.analysis.content) {
+                do { try await associate(input.file, content: input.analysis.content, match: match) }
+                catch { try await readFailure(error, file: input.file) }
+            } else { unmatched.append(input) }
         }
         let ordinary = BatchMatcher.prioritized(unmatched)
         var batch = BatchMatcher()
         let matches = index.photoMatches(ordinary)
-        for (var input, match) in zip(ordinary, matches) {
+        for (var input, proposed) in zip(ordinary, matches) {
             try check()
             let file = input.file
             // A single half can still have a partner in a later source.
@@ -344,18 +377,19 @@ final class SyncRound {
             }
             try check()
             // An earlier save in this batch can establish an exact match.
-            let original = index.originalMatch(input)
-            var sameVideo = false
-            if file.kind == .video && original != .identical {
+            var sameVideo: String?
+            if file.kind == .video, index.exactMatch(file, content: input.analysis.content) == nil {
                 progress.addIssues(try await index.prepareVideos([input]))
                 try check()
-                sameVideo = index.matchesVideo(input)
+                sameVideo = index.videoTarget(input)
             }
+            let match = index.currentMatch(proposed, for: input)
             let lower: [String]
-            switch batch.decide(input, original: original, photo: match,
+            switch batch.decide(input, original: index.originalMatch(input), photo: match,
                                 modelAvailable: index.modelAvailable, sameVideo: sameVideo) {
-            case .skip(let reason):
-                try skip([input], reason: reason)
+            case .skip(let match):
+                do { try await associate(file, content: input.analysis.content, match: match, candidate: input) }
+                catch { try await readFailure(error, file: file) }
                 continue
             case .waitForModel:
                 progress.retryCount += 1
@@ -373,11 +407,14 @@ final class SyncRound {
                 catch { try await readFailure(error, file: file); continue }
             }
             do {
-                if file.kind == .video, let id = input.analysis.content, try await index.matchesEdit(.video(id)) {
-                    do { try await reads.validate(file) }
-                    catch { try await readFailure(error, file: file); continue }
-                    try check()
-                    try skip([input], reason: .edited)
+                if file.kind == .video, let id = input.analysis.content, let edited = try await index.editedTarget(.video(id)) {
+                    do { try await associate(file, content: id, match: Match(target: edited.id, reason: .edited)) }
+                    catch { try await readFailure(error, file: file) }
+                    continue
+                }
+                if match.deferred || index.shouldDefer(input) {
+                    index.changes.deferDecision()
+                    live.hold(input.info.liveID)
                     continue
                 }
                 let resource = Resource(file.url)
@@ -388,6 +425,7 @@ final class SyncRound {
                 try index.register(target, analysis: input.analysis, sourceName: file.name, sourceSize: file.byteCount)
                 batch.register(target, from: input)
             } catch is StaleAsset {
+                index.changes.deferDecision()
                 live.hold(input.info.liveID)
             } catch { try await handle(error, file: file) }
         }
@@ -395,6 +433,11 @@ final class SyncRound {
 
     private func readFailure(_ error: Error, file: SourceFile) async throws {
         try SyncInterrupted.propagate(error)
+        if error is StaleAsset {
+            index.changes.deferDecision()
+            live.hold(try store.previousPairIdentity(at: file.fileKey))
+            return
+        }
         try await recordFailures([Issue(stage: .read, file: file, error: error)])
     }
 
@@ -409,13 +452,45 @@ final class SyncRound {
         progress.record(Issue(stage: verify ? .verify : .write, file: file, error: error))
     }
 
-    private func skip(_ group: [Candidate], reason: SkipReason) throws {
-        for item in group { try skip(item.file, reason: reason) }
+    private func associate(_ file: SourceFile, content: ContentID?, match initial: Match,
+                           candidate: Candidate? = nil) async throws {
+        let digest: ContentID
+        if let content { digest = content }
+        else { digest = try await analyzer.content(of: file, input: Resource(file.url)) }
+        let prior = index.associated.previous(file)
+        var match = initial
+        while prior?.target != match.target || prior?.content != digest || index.changes.isInvalid(match.target) ||
+                index.currentAsset(match.target).map({ $0.revision == nil }) == true {
+            if let asset = index.assets[match.target], try await !index.confirm(asset) {
+                guard let other = index.alternative(for: file, content: digest, candidate: candidate) else {
+                    throw StaleAsset()
+                }
+                match = other
+                continue
+            }
+            try await reads.validate(file)
+            try check()
+            let basis: LinkBasis
+            switch match.reason {
+            case .original: basis = .original
+            case .visual: basis = .visual
+            case .edited: basis = .edited
+            case .live, .removedLive: basis = .live
+            case .sameVideo: basis = .sameVideo
+            }
+            let link = FileLink(path: file.fileKey, stamp: file.stamp, target: match.target,
+                                role: file.kind == .photo ? .still : .video, basis: basis, content: digest,
+                                matchedID: match.matchedID)
+            try index.record([link], target: match.target)
+            break
+        }
+        countSkips([file], reason: match.reason)
     }
 
-    private func skip(_ file: SourceFile, reason: SkipReason) throws {
-        try store.record(file, skipped: reason.rawValue)
-        if let slot = sourceOrder[file.sourceID] { progress.sources[slot].skipped += 1 }
-        progress.decisions[reason.rawValue, default: 0] += 1
+    private func countSkips(_ files: [SourceFile], reason: SkipReason) {
+        for file in files {
+            if let slot = sourceOrder[file.sourceID] { progress.sources[slot].skipped += 1 }
+        }
+        progress.decisions[reason.rawValue, default: 0] += files.count
     }
 }

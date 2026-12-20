@@ -84,9 +84,11 @@ final class LibraryIndex {
     }
 
     private var photos = PhotoMatrix()
-    private var videos = [String: [MediaInfo]]()
+    private var videos = [String: [(id: String, info: MediaInfo)]]()
+    private var originals = [MediaKind: [ContentID: Set<String>]]()
+    private(set) var archived = [String: Asset]()
+    private(set) var associated = AssociatedFiles()
     private var longVideos = [String: [Asset]]()
-    private var identified = Set<String>()
     private(set) var assets = [String: Asset]()
     private(set) var missing = Set<String>()
     let allowed: () -> Bool
@@ -95,12 +97,63 @@ final class LibraryIndex {
     // motion are expensive, so only stream them for compatible source lengths.
     let exactPhotos = PhotoContentIndex()
     private var movies = VideoOriginals()
-    private(set) lazy var edits = EditedOutputs(library: library) { [unowned self] in try self.check() }
+    private(set) lazy var edits = EditedOutputs(index: self)
     private var signatures = [String: [Part: ContentID]]()
     private var unavailable = [MediaKind: Set<Int?>]()
+    private var undatedChecks = [String: UndatedReview]()
+    private var undatedPrints = [String: [Part: Fingerprint]]()
+    private var failedAssets = Set<String>()
+    private var failedVideoNames = Set<String>()
+    private var affectedFiles = Set<ContentID>()
+    let changes = IndexChanges()
+
+    func presence(of id: String) -> RelationshipPresence.State {
+        changes.presence(id) ?? (assets[id] == nil ? .missing : .present)
+    }
+
+    func currentAsset(_ id: String) -> Asset? { changes.isInvalid(id) ? nil : assets[id] }
+
+    func shouldDefer(_ input: Candidate) -> Bool {
+        changes.affects(input) || associated.previous(input.file).map { changes.isInvalid($0.target) } == true
+    }
+
+    // Keep direct evidence only to withhold an unsafe import. Matrix entries
+    // from these versions are excluded from winners and replacement plans.
+    private func holdEvidence(_ item: AssetAnalysis) {
+        let asset = item.asset
+        changes.hold(item.original.content)
+        changes.hold(item.motion)
+        changes.hold(item.edit.content)
+        changes.holdPair(item.original.info?.liveID)
+        changes.holdPair(item.edit.info?.liveID)
+        for cached in [item.original, item.edit] where cached.visualReady {
+            if let fp = cached.previous {
+                photos.append(fp, id: asset.id, edited: asset.edited, bytes: item.original.content?.byteCount ?? 0)
+            }
+        }
+    }
+
+    func invalidate(_ asset: Asset) async throws {
+        guard !changes.isInvalid(asset.id) else { return }
+        let current = try await reviewAsset(asset)
+        invalidatePublished(asset, current: current)
+    }
+
+    private func invalidatePublished(_ asset: Asset, current: Asset?) {
+        guard !changes.isInvalid(asset.id) else { return }
+        changes.invalidate(asset, current: current)
+        for content in signatures[asset.id, default: [:]].values { changes.hold(content) }
+        associated.holdLinks(to: asset.id, in: changes)
+        for (identity, members) in groups where members.contains(where: { $0.id == asset.id }) {
+            changes.holdPair(identity)
+        }
+    }
 
     private func remember(_ id: ContentID, kind: MediaKind, asset: Asset? = nil, part: Part = .original) {
-        if let asset { signatures[asset.id, default: [:]][part] = id }
+        if let asset {
+            signatures[asset.id, default: [:]][part] = id
+            originals[kind, default: [:]][id, default: []].insert(asset.id)
+        }
         if kind == .photo {
             exactPhotos.insert(id, asset: asset, part: part)
         } else {
@@ -109,7 +162,7 @@ final class LibraryIndex {
     }
 
     func signature(_ asset: Asset, _ part: Part) -> ContentID? {
-        guard assets[asset.id] == asset else { return nil }
+        guard currentAsset(asset.id) == asset else { return nil }
         return signatures[asset.id]?[part]
     }
 
@@ -121,35 +174,115 @@ final class LibraryIndex {
         try check()
         switch state {
         case .unchanged: return listed
-        case .changed(let current): return current
-        case .missing: return nil
+        case .changed(let current):
+            // A change in roles or edit state need not advance modificationDate.
+            // Expire only this obsolete version. Receipts and portraits live independently.
+            if let revision = listed.revision, current.revision == revision {
+                try store.execute("""
+                    UPDATE analysis SET revision=NULL WHERE key=? AND revision=?
+                    AND kind IN ('info','content','vector','limit','originalLimit')
+                    """, [.text(listed.key), .text(revision)])
+            }
+            return current
+        case .missing:
+            if assets[listed.id] == listed { invalidatePublished(listed, current: nil) }
+            return nil
         }
     }
 
     func requireCurrent(_ asset: Asset) async throws {
         guard try await reviewAsset(asset) == asset else { throw StaleAsset() }
+        try undatedChecks[asset.id]?.check()
+    }
+
+    // Only a version change can keep an unconfirmed digest as a reason
+    // to wait. A failed size check never enters the exact-match index.
+    @discardableResult
+    func verifiedContent(_ asset: Asset, _ part: Part, local: Resource? = nil,
+                         observed: inout ContentID?) async throws -> ContentID {
+        try check()
+        let id: ContentID
+        if let local { id = try local.contentID() }
+        else { id = try await library.contentID(asset, part: part) }
+        do { try await requireCurrent(asset) }
+        catch let change as StaleAsset {
+            observed = id
+            throw change
+        }
+        guard asset.resourceSizes[part].map({ $0 == id.byteCount }) ?? true else {
+            affectedFiles.insert(id)
+            throw SyncProblem("图库资源大小与清单不符", code: .unverified)
+        }
+        try store.saveContent(id, key: asset.key, part: part, version: asset.revision)
+        observed = id
+        return id
     }
 
     func loadContent(_ asset: Asset, _ part: Part) async throws {
-        try check()
-        let id = try await library.contentID(asset, part: part)
-        try check()
-        try await requireCurrent(asset)
-        guard asset.resourceSizes[part].map({ $0 == id.byteCount }) ?? true else {
-            throw SyncProblem("图库原件在核对期间发生变化", code: .unverified)
-        }
-        try check()
-        try store.saveContent(id, key: asset.key, part: part, version: asset.revision)
+        let id = try await demandContent(asset, part)
         remember(id, kind: part == .motion ? .video : asset.kind, asset: asset, part: part)
     }
 
-    func contains(_ item: Candidate) -> Bool {
-        guard let id = item.analysis.content else { return false }
-        return item.file.kind == .photo ? exactPhotos.contains(id) : movies.evidence(for: id) != nil
+    private func demandContent(_ asset: Asset, _ part: Part) async throws -> ContentID {
+        var observed: ContentID?
+        do {
+            return try await verifiedContent(asset, part, observed: &observed)
+        } catch let change as StaleAsset {
+            try await invalidate(asset)
+            changes.hold(observed)
+            throw change
+        }
+    }
+
+    func exactMatch(_ file: SourceFile, content: ContentID?) -> Match? {
+        guard let content else { return nil }
+        if let ids = originals[file.kind]?[content]?.filter({ !changes.isInvalid($0) }), !ids.isEmpty {
+            let preferred = associated.previous(file)?.target
+            let id = preferred.flatMap { ids.contains($0) ? $0 : nil }
+                ?? ids.filter { assets[$0] != nil }.min() ?? ids.min()!
+            return Match(target: id, reason: .original)
+        }
+        if let link = associated.alias(content, file: file, present: { assets[$0] != nil }, excluding: changes.isInvalid) {
+            return Match(target: link.target, reason: link.reason, matchedID: link.matchedID)
+        }
+        return nil
+    }
+
+    // A batch can outlive an asset it selected. Reconsider only the input
+    // that lost a candidate, never all source files or the entire catalog.
+    func currentMatch(_ match: PhotoMatch, for input: Candidate) -> PhotoMatch {
+        if let winner = match.winner, changes.isInvalid(winner.id) { return photoMatches([input])[0] }
+        if match.lower.contains(where: changes.isInvalid) { return photoMatches([input])[0] }
+        return match
+    }
+
+    func confirm(_ asset: Asset) async throws -> Bool {
+        guard !changes.isInvalid(asset.id) else { return false }
+        let current = try await reviewAsset(asset)
+        if current == asset {
+            do {
+                try undatedChecks[asset.id]?.check()
+                return true
+            } catch is StaleAsset {
+                // Same visible metadata cannot prove stability without a version.
+            }
+        }
+        invalidatePublished(asset, current: current)
+        return false
+    }
+
+    func alternative(for file: SourceFile, content: ContentID, candidate: Candidate?) -> Match? {
+        if let exact = exactMatch(file, content: content) { return exact }
+        guard let candidate else { return nil }
+        if let winner = photoMatches([candidate])[0].winner { return Match(target: winner.id, reason: .visual) }
+        if file.kind == .video, let video = videoTarget(candidate) { return Match(target: video, reason: .sameVideo) }
+        return nil
     }
 
     func originalMatch(_ input: Candidate) -> OriginalMatch {
-        if contains(input) { return .identical }
+        if let match = exactMatch(input.file, content: input.analysis.content) { return .identical(match) }
+        if let content = input.analysis.content, affectedFiles.contains(content) { return .missingEvidence }
+        if input.file.kind == .video && failedVideoNames.contains(input.file.name) { return .missingEvidence }
         if let sizes = unavailable[input.file.kind], sizes.contains(input.file.byteCount) || sizes.contains(nil) {
             return .missingEvidence
         }
@@ -184,10 +317,12 @@ final class LibraryIndex {
         for (part, key) in searches {
             while !matched(), let asset = movies.take(part, key) {
                 current += 1
-                if signature(asset, part) != nil { continue }
+                if changes.isInvalid(asset.id) || signature(asset, part) != nil { continue }
                 report(current, total)
                 do { try await loadContent(asset, part) }
-                catch {
+                catch is StaleAsset {
+                    if presence(of: asset.id) == .present { changes.hold(id) }
+                } catch {
                     if error is StorageError || error is LibraryUnavailable || error is CancellationError { throw error }
                     unavailable[.video, default: []].insert(key)
                     issues.append(Issue(stage: .library, path: asset.name, error: error))
@@ -199,122 +334,240 @@ final class LibraryIndex {
 
     @discardableResult
     func refresh(_ catalog: [Asset], report: (RoundResult) -> Void) async throws -> RoundResult {
-        var pending = [(Asset, [Part])]()
+        var pending = [Asset]()
         var status = RoundResult()
         status.total = catalog.count
         for asset in catalog {
             try check()
-            assets[asset.id] = asset
-            var needs = [Part]()
-            if asset.parts.contains(.motion) {
-                let part = Part.motion
-                let saved = try store.cached(asset.key, part: part, version: asset.revision)
-                if let id = saved.content { remember(id, kind: .video, asset: asset, part: part) }
-                else { movies.queue(asset, part) }
-            }
-            for part in asset.edited && asset.parts.contains(.edit) && asset.kind == .photo ? [Part.original, .edit] : [.original] {
-                let cache = try store.cached(asset.key, part: part, version: asset.revision)
-                if part == .original, let id = cache.content { remember(id, kind: asset.kind, asset: asset, part: part) }
-                // A missing result never hides the other successful result.
-                if cache.visualReady, let fp = cache.previous, part == .edit || cache.content != nil {
-                    appendPhoto(fp, asset: asset, part: part)
+            let item = try AssetAnalysis(asset, store: store)
+            if item.pending.isEmpty {
+                if item.lazyVideo && asset.revision == nil {
+                    undatedChecks[asset.id] = UndatedReview([asset], library: library)
                 }
-                if let info = cache.info, info.kind == asset.kind {
-                    if part == .original { rememberIdentity(asset, info) }
-                    if asset.kind == .video {
-                        videos[asset.name, default: []].append(info)
-                        if cache.content == nil { movies.queue(asset, part) }
-                        continue
-                    }
-                    if cache.visualReady && (part == .edit || cache.content != nil) { continue }
-                } else if asset.kind == .video && asset.duration > 10 && !asset.live {
-                    if cache.content == nil { movies.queue(asset, part) }
-                    longVideos[asset.name, default: []].append(asset)
-                    continue
-                }
-                needs.append(part)
+                publish(item)
+                status.checked += 1
+            } else {
+                pending.append(asset)
             }
-            if needs.isEmpty { status.checked += 1 } else { pending.append((asset, needs)) }
         }
         if !pending.isEmpty { report(status) }
-        for (asset, parts) in pending {
+        for asset in pending {
             try check()
-            var failures = [Issue]()
-            for part in parts {
-                do {
-                    try await analyze(asset, part)
-                } catch is CancellationError { throw CancellationError() }
-                catch let error as StorageError { throw error }
-                catch let error as LibraryUnavailable { throw error }
-                catch {
-                    if part == .original && signature(asset, part) == nil {
-                        unavailable[asset.kind, default: []].insert(asset.resourceSizes[part])
-                    }
-                    let issue = Issue(stage: .library, path: asset.name.isEmpty ? asset.id : asset.name, error: error)
-                    if part == .original {
-                        missing.insert(asset.id)
-                        if asset.live && !identified.contains(asset.id) { hasUnknownNative = true }
-                        if asset.kind == .video { videos[asset.name, default: []].append(MediaInfo(kind: .video)) }
-                    }
-                    failures.append(issue)
-                }
-            }
-            if !failures.isEmpty { status.recordLibraryIssues(failures) }
+            try await inspect(asset, status: &status)
             status.checked += 1
             report(status)
         }
-        try edits.index(catalog, store: store)
-        // Photos can return the first filename used for identical video bytes.
-        // Keep the successful source name even when that target is still visible.
-        var unconfirmed = [(path: String, stamp: String, target: Asset, part: Part, content: ContentID)]()
-        try store.forEachImport { path, version, id in
-            let cached = try store.cached(path, part: .original, version: version)
-            if let content = cached.content, let kind = cached.info?.kind {
-                if !cached.confirmed {
-                    // A recovered or late receipt needs independent evidence from the saved resource.
-                    guard let target = assets[id], target.kind == kind || target.live else { return }
-                    let part: Part = target.live && kind == .video ? .motion : .original
-                    if signature(target, part) == nil {
-                        unconfirmed.append((path, version, target, part, content))
-                        return
-                    }
-                    guard signature(target, part) == content else { return }
-                    try store.confirmContent(path, version: version)
-                }
-                if kind == .photo { remember(content, kind: kind) }
-            }
-            restoreHistory(path: path, version: version, id: id, cached: cached)
-        }
-        for entry in unconfirmed where !missing.contains(entry.target.id) {
-            try check()
-            do {
-                try await loadContent(entry.target, entry.part)
-                if signature(entry.target, entry.part) == entry.content {
-                    try store.confirmContent(entry.path, version: entry.stamp)
-                    let cached = try store.cached(entry.path, part: .original, version: entry.stamp)
-                    restoreHistory(path: entry.path, version: entry.stamp, id: entry.target.id, cached: cached)
-                }
-            } catch {
-                if error is LibraryUnavailable || error is CancellationError || error is StorageError { throw error }
-                status.addIssues([Issue(stage: .library, path: entry.target.name, error: error)])
-            }
-        }
+        try edits.index(catalog.compactMap { currentAsset($0.id) }, store: store)
+        try await restoreRelationships(status: &status)
+        status.libraryChanges = changes.summary
         return status
     }
 
-    private func restoreHistory(path: String, version: String, id: String, cached: CachedAnalysis) {
-        if let info = cached.info, info.kind == .video, let content = cached.content {
-            movies.record(content, history: info)
+    private func inspect(_ listed: Asset, status: inout RoundResult) async throws {
+        var item = try AssetAnalysis(listed, store: store)
+        var discarded: AssetAnalysis?
+        while true {
+            let observed = UndatedReview([item.asset], library: library)
+            do {
+                for part in item.pending {
+                    do { try await item.read(part, using: self) }
+                    catch let change as StaleAsset { throw change }
+                    catch {
+                        try SyncInterrupted.propagate(error)
+                        let name = item.asset.name
+                        item.failures.append((part, Issue(stage: .library, path: name.isEmpty ? listed.id : name, error: error)))
+                    }
+                }
+                try observed?.check()
+                undatedChecks[item.asset.id] = observed
+                publish(item)
+                if discarded != nil { changes.refreshed() }
+                if !item.failures.isEmpty { status.recordLibraryIssues(item.failures.map(\.1)) }
+                return
+            } catch is StaleAsset {
+                if !item.failures.isEmpty { status.recordLibraryIssues(item.failures.map(\.1)) }
+                let current = try await reviewAsset(item.asset)
+                if let current, current != listed, discarded == nil {
+                    discarded = item
+                    item = try AssetAnalysis(current, store: store)
+                    continue
+                }
+                assets[listed.id] = current ?? item.asset
+                changes.invalidate(item.asset, current: current)
+                if let discarded { holdEvidence(discarded) }
+                holdEvidence(item)
+                return
+            }
         }
-        let name = (path as NSString).lastPathComponent
-        if let target = assets[id], !missing.contains(id) {
-            guard target.kind == .video, target.name != name else { return }
+    }
+
+    private func publish(_ item: AssetAnalysis) {
+        let asset = item.asset
+        assets[asset.id] = asset
+        if asset.parts.contains(.motion) {
+            if let id = item.motion { remember(id, kind: .video, asset: asset, part: .motion) }
+            else { movies.queue(asset, .motion) }
         }
-        if let fp = cached.previous, cached.visualReady {
-            photos.append(fp, edited: false, bytes: cached.content?.byteCount ?? Int(version.prefix { $0 != "/" }) ?? 0)
+        if let id = item.original.content { remember(id, kind: asset.kind, asset: asset) }
+        if let info = item.original.info {
+            rememberIdentity(asset, info)
+            if asset.kind == .video { videos[asset.name, default: []].append((asset.id, info)) }
         }
-        if let info = cached.info, info.kind == .video {
-            videos[name, default: []].append(info)
+        if item.lazyVideo { longVideos[asset.name, default: []].append(asset) }
+        if asset.kind == .video, item.original.content == nil, item.failures.isEmpty {
+            movies.queue(asset, .original)
+        }
+        if item.original.visualReady, let fp = item.original.previous {
+            appendPhoto(fp, asset: asset, part: .original)
+        }
+        if item.edit.visualReady, let fp = item.edit.previous {
+            appendPhoto(fp, asset: asset, part: .edit)
+        }
+        guard !item.failures.isEmpty else { return }
+        failedAssets.insert(asset.id)
+        if item.failures.contains(where: { $0.0 == .original }) {
+            if item.original.content == nil { unavailable[asset.kind, default: []].insert(asset.resourceSizes[.original]) }
+            missing.insert(asset.id)
+            if asset.live && item.original.info?.liveID == nil { hasUnknownNative = true }
+            if asset.kind == .video { failedVideoNames.insert(asset.name) }
+        }
+    }
+
+    // Current catalog membership is the only deletion signal. Failed reads
+    // never turn a still-present asset into a missing one.
+    private func restoreRelationships(status: inout RoundResult) async throws {
+        let snapshots = try store.linkedAssets()
+        for (id, snapshot) in snapshots {
+            try check()
+            if changes.isInvalid(id) {
+                if let saved = try store.representative(id) {
+                    changes.hold(saved.content)
+                    changes.hold(saved.motion)
+                    changes.holdPair(saved.identity)
+                    for print in [saved.original, saved.edit] {
+                        if let fp = print?.fingerprint {
+                            photos.append(fp, id: id, edited: snapshot.edited, bytes: saved.bytes)
+                        }
+                    }
+                }
+                continue
+            }
+            if let current = assets[id] {
+                if current != snapshot, !failedAssets.contains(id), current.revision != nil, current.kind == .photo || signature(current, .original) != nil {
+                    try store.transaction {
+                        try store.saveLinkedAsset(current)
+                        try store.rememberRepresentative(current)
+                    }
+                }
+                continue
+            }
+            archived[id] = snapshot
+            guard let picture = try store.representative(id) else { continue }
+            if let content = picture.content {
+                originals[snapshot.kind, default: [:]][content, default: []].insert(id)
+                if snapshot.kind == .photo {
+                    exactPhotos.insert(content, asset: nil, part: .original)
+                } else {
+                    movies.record(content, history: picture.movie)
+                }
+            }
+            if let info = picture.movie, !snapshot.name.isEmpty {
+                videos[snapshot.name, default: []].append((id, info))
+            }
+            if let fp = picture.original?.fingerprint {
+                photos.append(fp, id: id, edited: snapshot.edited, bytes: picture.bytes, present: false)
+            }
+            if let fp = picture.edit?.fingerprint {
+                photos.append(fp, id: id, edited: true, bytes: picture.bytes, present: false, original: false)
+            }
+        }
+        for link in try store.links() {
+            try check()
+            var verified = link
+            if link.content == nil && link.basis == .imported && link.target == link.matchedID {
+                do {
+                    if let id = try await recoverContent(link) {
+                        verified = FileLink(path: link.path, stamp: link.stamp, target: link.target, role: link.role,
+                                            basis: .imported, content: id, identity: link.identity)
+                    }
+                } catch is StaleAsset {
+                    if let target = assets[link.target] { try await invalidate(target) }
+                    changes.deferDecision()
+                } catch {
+                    try SyncInterrupted.propagate(error)
+                    status.addIssues([Issue(stage: .library, path: assets[link.target]?.name ?? "", error: error)])
+                }
+            }
+            let active = assets[link.target]
+            if changes.isInvalid(link.target) {
+                changes.hold(verified.content)
+                changes.holdPair(verified.identity)
+            }
+            if let content = verified.content, failedAssets.contains(link.target) {
+                affectedFiles.insert(content)
+            }
+            let reuseName = active?.revision != nil && active == snapshots[link.target] && !failedAssets.contains(link.target) && !changes.isInvalid(link.target)
+            associated.add(verified, active: active != nil, reuseName: reuseName)
+            if let content = verified.content {
+                if link.role == .still {
+                    if assets[link.target] == nil || link.basis == .imported || link.matchedID != link.target {
+                        exactPhotos.insert(content, asset: nil, part: .original)
+                    }
+                } else if link.role == .video || link.role == .motion {
+                    // Keep alias hashes in the length prefilter, never treat
+                    // a paired motion as an ordinary movie based on its length.
+                    if assets[link.target] == nil || link.basis == .imported ||
+                        link.matchedID != link.target || link.basis == .sameVideo {
+                        let info = link.role == .video ? try store.cached(link.path, part: .original, version: link.stamp).info : nil
+                        movies.record(content, history: info)
+                        if let info, link.basis == .imported, link.target == link.matchedID {
+                            let name = (link.path as NSString).lastPathComponent
+                            if assets[link.target]?.name != name {
+                                videos[name, default: []].append((link.target, info))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func recoverContent(_ link: FileLink) async throws -> ContentID? {
+        guard let target = currentAsset(link.target), !missing.contains(target.id),
+              let content = try store.cached(link.path, part: .original, version: link.stamp).content else { return nil }
+        let part: Part = link.role == .motion ? .motion : .original
+        if signature(target, part) == nil { try await loadContent(target, part) }
+        guard signature(target, part) == content else { return nil }
+        try undatedChecks[target.id]?.check()
+        try store.transaction {
+            try store.confirmContent(link.path, version: link.stamp)
+            try store.saveLinkedAsset(target)
+            try store.rememberRepresentative(target)
+        }
+        return content
+    }
+
+    func record(_ links: [FileLink], target: String) throws {
+        guard !links.isEmpty else { return }
+        let current = currentAsset(target)
+        let changed = links.filter { !associated.contains($0) }
+        if changed.isEmpty { return }
+        try store.transaction {
+            for link in changed { try store.saveLink(link) }
+            if let current {
+                try store.saveLinkedAsset(current)
+                try store.rememberRepresentative(current, fallback: undatedPrints[target]?[.original],
+                                                 rendered: undatedPrints[target]?[.edit],
+                                                 content: signature(current, .original))
+            }
+        }
+        for link in changed {
+            let nameAlias = link.basis == .sameVideo && current?.revision != nil
+            associated.add(link, active: current != nil, reuseName: nameAlias)
+            if nameAlias, let content = link.content {
+                let info = try store.cached(link.path, part: .original, version: link.stamp).info
+                movies.record(content, history: info)
+            }
         }
     }
 
@@ -338,71 +591,9 @@ final class LibraryIndex {
     }
 
     private func appendPhoto(_ fp: Fingerprint, asset: Asset, part: Part) {
+        if asset.revision == nil { undatedPrints[asset.id, default: [:]][part] = fp }
         let bytes = signature(asset, .original)?.byteCount ?? asset.resourceSizes[.original] ?? 0
-        photos.append(fp, edited: asset.edited, bytes: bytes, original: part == .original ? asset.id : nil)
-    }
-
-    private func analyze(_ asset: Asset, _ part: Part) async throws {
-        let cached = try store.cached(asset.key, part: part, version: asset.revision)
-        defer {
-            // Even a failed hash backfill must not suppress an existing visual result.
-            if part == .original, cached.content == nil, cached.visualReady, let fp = cached.previous {
-                appendPhoto(fp, asset: asset, part: part)
-            }
-        }
-        if cached.info != nil && asset.kind == .photo && (cached.visualReady || cached.limitedAt >= budget) {
-            if part == .original && cached.content == nil { try await loadContent(asset, part) }
-            if !cached.visualReady { throw MediaError.overBudget }
-            return
-        }
-        let file: Resource
-        do {
-            if let bytes = asset.resourceSizes[part], bytes > Resource.temporaryLimit {
-                throw MediaError.originalTooLarge
-            }
-            file = try await resource(asset, part: part, cached: cached)
-        } catch MediaError.originalTooLarge {
-            if part == .original && cached.content == nil { try await loadContent(asset, part) }
-            throw MediaError.originalTooLarge
-        }
-        defer { withExtendedLifetime(file) {} }
-        try check()
-        if part == .original && signature(asset, part) == nil {
-            let id = try file.contentID()
-            try check()
-            guard try await library.lookup(asset.id) == asset else { throw SyncProblem("图库资源已变化") }
-            try check()
-            try store.saveContent(id, key: asset.key, part: part, version: asset.revision)
-            remember(id, kind: asset.kind, asset: asset, part: part)
-        }
-        let info: MediaInfo
-        if let known = cached.info {
-            info = known
-        } else {
-            info = try await Media.inspect(file.url, kind: asset.kind, native: asset.live)
-        }
-        try check()
-        guard try await library.lookup(asset.id) == asset else { throw SyncProblem("图库资源已变化") }
-        if cached.info == nil {
-            try store.saveInfo(info, key: asset.key, part: part, version: asset.revision)
-            if part == .original { rememberIdentity(asset, info) }
-        }
-        if asset.kind == .video {
-            videos[asset.name, default: []].append(info)
-            return
-        }
-        if !cached.visualReady {
-            let fp: Fingerprint?
-            do { fp = try await fingerprint(file.url, previous: cached.previous) }
-            catch MediaError.overBudget {
-                try store.noteLimit(budget, key: asset.key, part: part, version: asset.revision)
-                throw MediaError.overBudget
-            }
-            try check()
-            guard try await library.lookup(asset.id) == asset else { throw SyncProblem("图库资源已变化") }
-            try store.savePrint(fp, key: asset.key, part: part, version: asset.revision)
-            if let fp { appendPhoto(fp, asset: asset, part: part) }
-        }
+        photos.append(fp, id: asset.id, edited: asset.edited, bytes: bytes, original: part == .original)
     }
 
     func fingerprint(_ url: URL, previous: Fingerprint?) async throws -> Fingerprint? {
@@ -417,14 +608,15 @@ final class LibraryIndex {
     private func rememberIdentity(_ asset: Asset, _ info: MediaInfo) {
         if asset.kind == .video { movies.identify(asset, info: info, content: signature(asset, .original)) }
         if let identity = info.liveID {
-            identified.insert(asset.id)
             groups[identity, default: []].append(asset)
         } else if asset.live {
             hasUnknownNative = true
         }
     }
 
-    func members(of identity: String) -> [Asset] { groups[identity] ?? [] }
+    func members(of identity: String) -> [Asset] {
+        groups[identity, default: []].filter { !changes.isInvalid($0.id) }
+    }
 
     func originalPrint(of target: Asset) throws -> Fingerprint? {
         let cached = try store.cached(target.key, part: .original, version: target.revision)
@@ -438,10 +630,22 @@ final class LibraryIndex {
             let name = item.file.name
             for asset in longVideos.removeValue(forKey: name) ?? [] {
                 try check()
-                do { try await analyze(asset, .original) }
-                catch {
-                    if error is StorageError || error is LibraryUnavailable || error is CancellationError { throw error }
-                    videos[name, default: []].append(MediaInfo(kind: .video))
+                if changes.isInvalid(asset.id) { continue }
+                var item = try AssetAnalysis(asset, store: store)
+                do {
+                    try await item.read(.original, using: self)
+                    if let content = item.original.content { remember(content, kind: .video, asset: asset) }
+                    if let info = item.original.info {
+                        rememberIdentity(asset, info)
+                        videos[asset.name, default: []].append((asset.id, info))
+                    }
+                } catch is StaleAsset {
+                    try await invalidate(asset)
+                    changes.holdVideo(name)
+                    holdEvidence(item)
+                } catch {
+                    try SyncInterrupted.propagate(error)
+                    failedVideoNames.insert(name)
                     failures.append(Issue(stage: .library, path: name, error: error))
                 }
             }
@@ -453,11 +657,11 @@ final class LibraryIndex {
                   sourceSize: Int? = nil, motion: ContentID? = nil, motionSize: Int? = nil) throws {
         if assets.updateValue(asset, forKey: asset.id) == nil {
             rememberIdentity(asset, analysis.info)
-            if let fp = analysis.print { photos.append(fp, edited: asset.edited, bytes: analysis.content?.byteCount ?? 0, original: asset.id) }
+            if let fp = analysis.print { photos.append(fp, id: asset.id, edited: asset.edited, bytes: analysis.content?.byteCount ?? 0) }
             if asset.kind == .video {
-                videos[asset.name, default: []].append(analysis.info)
+                videos[asset.name, default: []].append((asset.id, analysis.info))
                 if let sourceName, sourceName != asset.name {
-                    videos[sourceName, default: []].append(analysis.info)
+                    videos[sourceName, default: []].append((asset.id, analysis.info))
                 }
             }
         }
@@ -477,28 +681,23 @@ final class LibraryIndex {
         if analysis.print != nil || analysis.visualChecked {
             try store.savePrint(analysis.print, key: asset.key, part: .original, version: asset.revision)
         }
+        try store.rememberRepresentative(asset, fallback: analysis.print)
     }
 
-    func matchesEdit(_ input: EditedInput) async throws -> Bool {
-        try await edits.matches(input, read: editedContent)
+    func editedTarget(_ input: EditedInput) async throws -> Asset? {
+        try await edits.target(input, read: editedContent)
     }
 
     private func editedContent(_ asset: Asset, _ part: Part) async throws -> ContentID {
         let saved = try store.cached(asset.key, part: part, version: asset.revision)
         if let content = saved.content { return content }
-        try check()
-        let content = try await library.contentID(asset, part: part)
-        try await requireCurrent(asset)
-        guard asset.resourceSizes[part].map({ $0 == content.byteCount }) ?? true else {
-            throw SyncProblem("图库编辑版本已变化", code: .unverified)
-        }
-        try check()
-        try store.saveContent(content, key: asset.key, part: part, version: asset.revision)
-        return content
+        return try await demandContent(asset, part)
     }
 
-    func matchesVideo(_ input: Candidate) -> Bool {
-        videos[input.file.name, default: []].contains { Matching.sameVideo($0, input.info) }
+    func videoTarget(_ input: Candidate) -> String? {
+        let ids = videos[input.file.name, default: []].filter { !changes.isInvalid($0.id) && Matching.sameVideo($0.info, input.info) }.map(\.id)
+        if let prior = associated.previous(input.file), ids.contains(prior.target) { return prior.target }
+        return ids.min()
     }
 
     func photoMatches(_ inputs: [Candidate]) -> [PhotoMatch] {
@@ -506,7 +705,9 @@ final class LibraryIndex {
         let indices = inputs.indices.filter { inputs[$0].analysis.print?.vector.count == 1024 }
         for offset in stride(from: 0, to: indices.count, by: 8) {
             let batch = indices.dropFirst(offset).prefix(8)
-            let matches = photos.search(batch.compactMap { inputs[$0].analysis.print }, bytes: batch.map { inputs[$0].file.byteCount })
+            let matches = photos.search(batch.compactMap { inputs[$0].analysis.print }, bytes: batch.map { inputs[$0].file.byteCount },
+                                        preferred: batch.map { associated.previous(inputs[$0].file)?.target },
+                                        invalid: changes.isInvalid)
             for (index, found) in zip(batch, matches) { result[index] = found }
         }
         return result
@@ -604,44 +805,47 @@ extension Store {
     }
 }
 
-private final class PhotoMatrix {
+final class PhotoMatrix {
     private final class Block {
         var values: [Float] = []
-        var sizes: [PhotoQuality] = []
-        var originals = [String?]()
+        var references = [PhotoReference]()
         init() { values.reserveCapacity(2048 * 1024) }
     }
     private var blocks = [Block]()
 
-    func append(_ fp: Fingerprint, edited: Bool, bytes: Int, original: String? = nil) {
+    func append(_ fp: Fingerprint, id: String, edited: Bool, bytes: Int, present: Bool = true, original: Bool = true) {
         guard fp.vector.count == 1024 else { return }
-        if blocks.isEmpty || blocks.last?.sizes.count == 2048 { blocks.append(Block()) }
+        if blocks.isEmpty || blocks.last?.references.count == 2048 { blocks.append(Block()) }
         let block = blocks[blocks.count - 1]
         block.values.append(contentsOf: fp.vector)
-        block.sizes.append(PhotoQuality(fp, edited: edited, bytes: bytes))
-        block.originals.append(original)
+        block.references.append(PhotoReference(id: id, quality: PhotoQuality(fp, edited: edited, bytes: bytes),
+                                               present: present, original: original))
     }
 
     // Each score must pass both dimension checks on that same reference.
-    func search(_ queries: [Fingerprint], bytes: [Int]) -> [PhotoMatch] {
+    func search(_ queries: [Fingerprint], bytes: [Int], preferred: [String?] = [],
+                invalid: (String) -> Bool = { _ in false }) -> [PhotoMatch] {
         var columns = [Float](repeating: 0, count: queries.count * 1024)
         vDSP_mtrans(queries.flatMap(\.vector), 1, &columns, 1, 1024, vDSP_Length(queries.count))
-        var matches = queries.map { _ in PhotoMatch() }
+        var matches = queries.indices.map { PhotoMatch(preferred: preferred.isEmpty ? nil : preferred[$0]) }
         var scores = [Float](repeating: 0, count: queries.count * 2048)
         for block in blocks {
-            let count = block.sizes.count
+            let count = block.references.count
             vDSP_mmul(block.values, 1, columns, 1, &scores, 1,
                       vDSP_Length(count), vDSP_Length(queries.count), 1024)
-            for i in queries.indices where !matches[i].duplicate {
+            for i in queries.indices {
                 let source = PhotoQuality(queries[i], bytes: bytes[i])
                 for j in 0..<count {
                     let score = scores[j * queries.count + i]
                     guard score >= Matching.threshold else { continue }
-                    matches[i].consider(block.sizes[j], original: block.originals[j], source: source, score: score)
-                    if matches[i].duplicate { break }
+                    let ref = block.references[j]
+                    if invalid(ref.id) {
+                        if ref.quality.size.covers(source.size, score: score) { matches[i].deferred = true }
+                    } else {
+                        matches[i].consider(ref, source: source, score: score)
+                    }
                 }
             }
-            if matches.allSatisfy(\.duplicate) { break }
         }
         return matches
     }

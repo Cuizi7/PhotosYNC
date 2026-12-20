@@ -78,7 +78,22 @@ struct SourceProgress: Equatable {
     var skipped = 0
 }
 
+struct RelationshipPresence: Equatable {
+    enum State { case present, missing, unknown }
+    let photos: State
+    var disk: State
+}
+
+struct LibraryChanges: Equatable {
+    var refreshed = 0
+    var disappeared = 0
+    var deferred = 0
+}
+
 struct RoundResult: Equatable {
+    var libraryChanges = LibraryChanges()
+    // Available after a completed pass. Absence of an observation is unknown.
+    var relationships = [String: RelationshipPresence]()
     enum Phase: String {
         case preparing = "正在准备", syncing = "正在同步"
         case offline = "等待来源恢复", awaitingPhotos = "等待 Photos 确认"
@@ -121,7 +136,7 @@ struct RoundResult: Equatable {
             message = "请添加或启用来源目录"
         } else if otherSourcesOffline && sources.allSatisfy({ $0.state == .offline }) {
             phase = .offline
-        } else if sources.contains(where: { $0.state == .offline }) || retryCount > 0 || !issues.isEmpty {
+        } else if sources.contains(where: { $0.state == .offline }) || retryCount > 0 || libraryChanges.deferred > 0 || !issues.isEmpty {
             phase = .partial
         } else {
             phase = .complete

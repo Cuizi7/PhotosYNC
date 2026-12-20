@@ -49,19 +49,59 @@ final class LivePhoto {
 
     private var verification: LivePhotoVerification { LivePhotoVerification(index: index) }
 
-    // Reconcile only this pair against the complete catalog. A restore must
-    // bring back the same native asset and identity, with fresh verification.
-    private func history(_ id: String) throws -> PairRecord? {
-        guard var record = try index.store.pair(id) else { return nil }
-        if record.status == .deleted {
-            guard index.members(of: id).contains(where: { $0.id == record.target && $0.live }) else { return record }
-            record.invalidateVerification()
-        } else {
-            guard index.assets[record.target] == nil else { return record }
-            record.status = .deleted
+    // Historical components can prevent a duplicate. They can never supply
+    // bytes to assemble a new Live Photo, or authorize cleanup.
+    private func coveredByHistory(_ group: PairGroup, known: PairRecord?) async throws -> Bool {
+        let previous = index.associated.live[group.id, default: []].filter { index.presence(of: $0.target) == .missing }
+        let targets = Dictionary(grouping: previous, by: \.target)
+        let absent = known.flatMap { index.presence(of: $0.target) == .missing ? $0.target : nil }
+        guard !targets.isEmpty || absent != nil else { return false }
+        let inputs = group.inputs
+        var hashes = [ContentID]()
+        for item in inputs {
+            if let digest = item.analysis.content { hashes.append(digest) }
+            else { hashes.append(try await content(of: item.file)) }
         }
-        try index.store.save(record)
-        return record
+        for target in targets.keys.sorted() {
+            let candidates = targets[target]!
+            // Edited and original pairs must each stand on their own.
+            if let edited = [false, true].first(where: { edited in
+                zip(inputs, hashes).allSatisfy { item, hash in
+                    let role: FileRole = item.info.kind == .photo ? .still : .motion
+                    return candidates.contains { $0.role == role && $0.content == hash && ($0.basis == .edited) == edited }
+                }
+            }) {
+                try await skipVerified(inputs, reason: .removedLive, target: target, editAlias: edited)
+                return true
+            }
+        }
+        // Compare a genuinely new complete source against the last verified
+        // winner. Only the same original pairing may compete on quality.
+        var older = false
+        for target in Set(targets.keys).union([absent].compactMap { $0 }).sorted() {
+            guard let asset = index.archived[target], asset.live,
+                  let saved = try index.store.representative(target),
+                  saved.identity == group.id, let fp = saved.original?.fingerprint else { continue }
+            let stills = inputs.filter { $0.info.kind == .photo }
+            guard let still = representativeStill(stills), let candidate = still.analysis.print else { continue }
+            let mov = inputs.filter { $0.info.kind == .video }
+            guard mov.count <= 1 else { continue }
+            let source = PhotoQuality(candidate, bytes: still.file.byteCount + (mov.first?.file.byteCount ?? 0))
+            let existing = PhotoQuality(fp, edited: asset.edited, bytes: saved.bytes + (saved.motion?.byteCount ?? asset.resourceSizes[.motion] ?? 0))
+            if group.complete && source > existing && Matching.covers(candidate, source: fp) {
+                older = true
+                continue
+            }
+            if stills.allSatisfy({ item in item.analysis.print.map { Matching.covers(fp, source: $0) } == true }) {
+                try await skipVerified(inputs, reason: .removedLive, target: target)
+                return true
+            }
+        }
+        if absent != nil && !older {
+            // Unknown quality is not permission to synthesize a missing pair.
+            throw pairConflict([group], "无法确认来源与已移除的实况照片是否对应")
+        }
+        return false
     }
 
     // Return just the inputs which still need ordinary photo or video handling.
@@ -78,22 +118,23 @@ final class LivePhoto {
     private func resolve(_ group: PairGroup) async throws -> [Candidate] {
         let id = group.id
         let inputs = group.inputs
-        let known = try history(id)
-        if known?.status == .deleted {
-            try onSkip(inputs, .removedLive)
-            return []
-        }
+        var known = try index.store.pair(id)
         let members = index.members(of: id)
         let native = members.filter(\.live)
-        if native.isEmpty && Set(inputs.map(\.info.kind) + members.map(\.kind)).count < 2 { return inputs }
+        if try await coveredByHistory(group, known: known) { return [] }
+        if let record = known, index.presence(of: record.target) == .missing { known = nil }
+        let heldByChange = index.changes.affectsPair(id) || inputs.contains(where: index.shouldDefer) ||
+            known.map { index.changes.isInvalid($0.target) } == true
+        if !heldByChange && native.isEmpty && Set(inputs.map(\.info.kind) + members.map(\.kind)).count < 2 { return inputs }
         guard !index.hasUnknownNative else {
             throw Issue(stage: .verify, file: inputs[0].file,
                         error: SyncProblem("等待核对已有实况照片", code: .unverified))
         }
         func conflict() -> Issue { pairConflict([group], "实况照片的版本或原件存在冲突") }
-        guard !native.isEmpty || known == nil else { throw conflict() }
+        guard !native.isEmpty || known == nil || heldByChange else { throw conflict() }
         do {
             if case let .covered(remaining) = try await match(group, among: native) { return remaining }
+            if heldByChange || index.changes.affectsPair(id) { throw StaleAsset() }
             if let target = native.first, native.count == 1, !group.complete {
                 guard target.inUserLibrary, !target.protected, known == nil || known?.target == target.id,
                       try await reuse(target, id: id, inputs: inputs, known: known) else { throw conflict() }
@@ -104,6 +145,7 @@ final class LivePhoto {
             }
             return []
         } catch is StaleAsset {
+            index.changes.deferDecision()
             held.insert(id)
             return []
         } catch let issue as Issue {
@@ -125,8 +167,8 @@ final class LivePhoto {
     // the same identifier still needs its own ordinary decision.
     private func match(_ group: PairGroup, among natives: [Asset]) async throws -> Match {
         let inputs = group.inputs
-        if !natives.isEmpty, try await exactTarget(inputs, among: natives) {
-            try await skipVerified(inputs, reason: .original)
+        if !natives.isEmpty, let target = try await exactTarget(inputs, among: natives) {
+            try await skipVerified(inputs, reason: .original, target: target.id)
             return .covered(remaining: [])
         }
         guard group.complete, index.edits.hasLive(group.id) else { return .unmatched }
@@ -137,20 +179,20 @@ final class LivePhoto {
         let motion: ContentID
         if let saved = movie.analysis.content { motion = saved }
         else { motion = try await content(of: movie.file) }
-        guard try await matchesEdit(group.id, photo: photo, motion: motion) else { return .unmatched }
+        guard let edited = try await matchesEdit(group.id, photo: photo, motion: motion) else { return .unmatched }
         // The other stills also carry analysis from before the playback check.
         try await validateSources(inputs)
-        try onSkip(stills.filter { $0.analysis.content == photo } + [movie], .edited)
+        try await skipVerified(stills.filter { $0.analysis.content == photo } + [movie], reason: .edited, target: edited.id)
         return .covered(remaining: stills.filter { $0.analysis.content != photo })
     }
 
     private func matchesEdit(_ id: String, photo: ContentID, motion: ContentID,
-                             originals: [Asset] = []) async throws -> Bool {
-        guard try await index.matchesEdit(.live(identity: id, photo: photo, motion: motion)) else { return false }
+                             originals: [Asset] = []) async throws -> Asset? {
+        guard let edited = try await index.editedTarget(.live(identity: id, photo: photo, motion: motion)) else { return nil }
         for original in originals {
             try await index.requireCurrent(original)
         }
-        return true
+        return edited
     }
 
     // After a slow library check, validate the whole group before recording
@@ -163,44 +205,71 @@ final class LivePhoto {
         try index.check()
     }
 
-    private func skipVerified(_ inputs: [Candidate], reason: SkipReason,
-                              visualCopies: [Candidate] = []) async throws {
-        try await validateSources(inputs + visualCopies)
+    private func skipVerified(_ inputs: [Candidate], reason: SkipReason, target: String,
+                              visualCopies: [Candidate] = [], editAlias: Bool = false) async throws {
+        let group = inputs + visualCopies
+        guard !group.isEmpty else { return }
+        var links = [FileLink]()
+        for (i, item) in group.enumerated() {
+            let file = item.file
+            let hash: ContentID
+            if let id = item.analysis.content { hash = id }
+            else { hash = try await content(of: file) }
+            if let existing = index.associated.previous(file), existing.target == target, existing.content == hash { continue }
+            let basis: LinkBasis
+            switch i < inputs.count ? reason : .visual {
+            case .original: basis = .original
+            case .edited: basis = .edited
+            case .visual: basis = .visual
+            default: basis = editAlias ? .edited : .live
+            }
+            links.append(FileLink(path: file.fileKey, stamp: file.stamp, target: target,
+                                  role: file.kind == .photo ? .still : .motion, basis: basis,
+                                  content: hash, identity: item.info.liveID))
+        }
+        if let current = index.assets[target] { try await index.requireCurrent(current) }
+        try await validateSources(group)
+        try index.record(links, target: target)
         if !inputs.isEmpty { try onSkip(inputs, reason) }
         if !visualCopies.isEmpty { try onSkip(visualCopies, .visual) }
     }
 
-    private func exactTarget(_ inputs: [Candidate], among natives: [Asset]) async throws -> Bool {
+    private func exactTarget(_ inputs: [Candidate], among natives: [Asset]) async throws -> Asset? {
         let photos = inputs.filter { $0.file.kind == .photo }
         let movies = inputs.filter { $0.file.kind == .video }
         guard let still = photos.first?.analysis.content, movies.count <= 1,
-              photos.allSatisfy({ $0.analysis.content == still }) else { return false }
+              photos.allSatisfy({ $0.analysis.content == still }) else { return nil }
         var motion = movies.first?.analysis.content
         for target in natives where target.inUserLibrary && !target.protected {
             guard index.signature(target, .original) == still else { continue }
-            let observed = UndatedReview([target], library: index.library)
-            if observed != nil {
-                try await index.loadContent(target, .original)
-                guard index.signature(target, .original) == still else { continue }
-            }
-            if let movie = movies.first {
-                if let size = target.resourceSizes[.motion], size != movie.file.byteCount { continue }
-                if motion == nil { motion = try await content(of: movie.file) }
-                if observed != nil || index.signature(target, .motion) == nil {
-                    try await index.loadContent(target, .motion)
+            do {
+                let observed = UndatedReview([target], library: index.library)
+                if observed != nil {
+                    try await index.loadContent(target, .original)
+                    guard index.signature(target, .original) == still else { continue }
                 }
-                guard index.signature(target, .motion) == motion else { continue }
+                if let movie = movies.first {
+                    if let size = target.resourceSizes[.motion], size != movie.file.byteCount { continue }
+                    if motion == nil { motion = try await content(of: movie.file) }
+                    if observed != nil || index.signature(target, .motion) == nil {
+                        try await index.loadContent(target, .motion)
+                    }
+                    guard index.signature(target, .motion) == motion else { continue }
+                }
+                try index.check()
+                guard try await index.library.playable(target) else {
+                    throw SyncProblem("等待确认已有实况照片可播放", code: .unverified)
+                }
+                try await index.requireCurrent(target)
+                try observed?.check()
+                try index.check()
+                return target
+            } catch is StaleAsset {
+                try await index.invalidate(target)
+                index.changes.holdPair(inputs.first?.info.liveID)
             }
-            try index.check()
-            guard try await index.library.playable(target) else {
-                throw SyncProblem("等待确认已有实况照片可播放", code: .unverified)
-            }
-            try await index.requireCurrent(target)
-            try observed?.check()
-            try index.check()
-            return true
         }
-        return false
+        return nil
     }
 
     private func precedes(_ lhs: Candidate, _ rhs: Candidate) -> Bool {
@@ -284,7 +353,7 @@ final class LivePhoto {
         try index.check()
         try await index.requireCurrent(target)
         try index.check()
-        try await skipVerified(exact, reason: .live, visualCopies: visual)
+        try await skipVerified(exact, reason: .live, target: target.id, visualCopies: visual)
         if record != known { try index.store.save(record) }
         return true
     }
@@ -330,8 +399,8 @@ final class LivePhoto {
         return chooseSource ? [winner.photo, winner.movie] : nil
     }
 
-    private func skipPairedCopies(_ copies: [Candidate]) async throws {
-        try await skipVerified(copies.filter { $0.info.kind == .video }, reason: .live,
+    private func skipPairedCopies(_ copies: [Candidate], target: Asset) async throws {
+        try await skipVerified(copies.filter { $0.info.kind == .video }, reason: .live, target: target.id,
                                visualCopies: copies.filter { $0.info.kind == .photo })
     }
 
@@ -355,7 +424,7 @@ final class LivePhoto {
         try index.check()
         try await index.requireCurrent(best.asset)
         guard let winner else {
-            try await skipPairedCopies(sources)
+            try await skipPairedCopies(sources, target: best.asset)
             return selection
         }
         try await create(id, winner, [], replacing: selection.snapshot)
@@ -363,14 +432,17 @@ final class LivePhoto {
         let targets = natives(id).map { selection.snapshot.assets[$0.id] ?? $0 }
         let updated = try await verification.select(id, targets, record, visual: true)
         guard updated.best.asset.id == record?.target else { throw SyncProblem("等待确认新建的实况照片") }
-        try await skipPairedCopies(sources.filter { source in !winner.contains { $0.file == source.file } })
+        try await skipPairedCopies(sources.filter { source in !winner.contains { $0.file == source.file } }, target: updated.best.asset)
         return updated
     }
 
     private func review(_ id: String, _ groups: [PairGroup], _ listedSingles: [Asset],
                         issues: inout [Issue]) async throws -> CleanupGroup? {
-        var record = try history(id)
-        if record?.status == .deleted { return nil }
+        var record = try index.store.pair(id)
+        if let saved = record, index.presence(of: saved.target) == .missing {
+            if natives(id).isEmpty && !groups.contains(where: \.complete) { return nil }
+            record = nil
+        }
         let complete = groups.filter(\.complete)
         let sources = groups.flatMap(\.inputs)
         var targets = natives(id)
@@ -407,7 +479,7 @@ final class LivePhoto {
             $0.kind == .photo && !$0.extraMotion && !excluded.contains($0)
         }
         var selection = try await verification.select(id, targets, record, visual: visual)
-        try await skipPairedCopies(copies)
+        try await skipPairedCopies(copies, target: selection.best.asset)
 
         // Only whole pairs compete on image quality. Each loose input must stand on its own.
         var comparisons = [[PairGroup]]()
@@ -443,7 +515,6 @@ final class LivePhoto {
             do {
                 // Cross-directory matches are allowed only for two unique halves.
                 if inputs.count == 2, combined.complete, !index.hasUnknownNative,
-                   try history(id)?.status != .deleted,
                    case .covered = try await match(combined, among: natives(id)) { continue }
 
                 // Each single gets its own decision. Publish the first save before
@@ -459,6 +530,7 @@ final class LivePhoto {
                     }
                 }
             } catch is StaleAsset {
+                index.changes.deferDecision()
                 held.insert(id)
             } catch {
                 try SyncInterrupted.propagate(error)
@@ -481,12 +553,14 @@ final class LivePhoto {
             try index.check()
             let singles = index.members(of: identity).filter { !$0.live }
             let sources = waiting[identity] ?? []
+            if index.changes.affectsPair(identity) { continue }
             if sources.contains(where: { $0.inputs.contains { stopped($0.file) } }) { continue }
             do {
                 if let group = try await review(identity, sources, singles, issues: &result.issues) {
                     result.cleanup.append(group)
                 }
             } catch is StaleAsset {
+                index.changes.deferDecision()
                 continue
             } catch let issue as Issue where issue.stage == .read {
                 try await onReadFailure(issue)
@@ -564,10 +638,11 @@ final class LivePhoto {
         // For completion using existing singles, compare the actual two resources.
         // Both components have already been checked against any inputs supplied.
         if !old.isEmpty, index.edits.hasLive(id),
-           try await matchesEdit(id, photo: stillContent, motion: movieContent, originals: old) {
-            try await skipVerified(inputs, reason: .edited, visualCopies: copies)
+           let edited = try await matchesEdit(id, photo: stillContent, motion: movieContent, originals: old) {
+            try await skipVerified(inputs, reason: .edited, target: edited.id, visualCopies: copies)
             return .matchedEdit
         }
+        guard !index.changes.affectsPair(id) else { throw StaleAsset() }
         let members = index.members(of: id).map { replacing?.assets[$0.id] ?? $0 }
         let edited = members.filter { $0.edited && $0.kind == .photo }.map(\.id)
         let upload = Import(files: inputs.map(\.file), photo: photo, video: video, previous: old,
@@ -579,7 +654,7 @@ final class LivePhoto {
             analysis.print = try index.originalPrint(of: oldPhoto)
         }
         try index.register(target, analysis: analysis, motion: movieContent, motionSize: videos.first?.file.byteCount)
-        try await skipVerified(copies, reason: .visual)
+        try await skipVerified(copies, reason: .visual, target: target.id)
         return .saved
     }
 }

@@ -47,6 +47,7 @@ final class ExactContentTests: SyncTestCase {
             if part == .edit { fake?.items[id]?.asset.revision = "new" }
         }
         let held = await scan()
+        XCTAssertEqual(held.phase, .partial)
         XCTAssertTrue(held.issues.isEmpty)
         XCTAssertEqual(held.skipped, 0)
         XCTAssertEqual(fake.writes, [["unrelated.jpg"]])

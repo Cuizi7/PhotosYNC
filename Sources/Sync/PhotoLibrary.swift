@@ -28,7 +28,6 @@ struct Asset: Identifiable, Hashable, Codable {
     var extraMotion = false
     var inUserLibrary = true
     var parts: Set<Part> = [.original]
-    // Optional so older serialized snapshots remain decodable.
     var ambiguousEdit: Part?
     // A download may make a previously unknown size available without changing the asset.
     var resourceSizes: [Part: Int] = [:]
@@ -103,14 +102,11 @@ struct PairRecord: Codable, Equatable {
     var status: Status
     var revisions: [String: String] = [:]
     var covered: [String: String] = [:]
-    // A legacy members list describes inputs, not verified cleanup candidates.
     var candidateIDs: [String]?
     var protectedIDs: [String]?
     var details: [String: PhotoDetail]?
-    // Only the v1 pending-write format uses this field. Live pair history never sets it.
-    var upgrade: PhotoUpgrade?
     var replacedEdits: [String]?
-    enum Status: String, Codable { case verify, complete, retained, deleted }
+    enum Status: String, Codable { case verify, complete, retained }
 
     mutating func invalidateVerification() {
         covered.removeAll()

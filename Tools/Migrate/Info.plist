@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDisplayName</key><string>PhotosYNC Migration</string>
+<key>CFBundleIdentifier</key><string>local.photosync.migrate</string>
+<key>CFBundleExecutable</key><string>Migrate</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
+<key>NSPhotoLibraryUsageDescription</key><string>用于按要求核实图库项目的身份与版本。仅清单模式不读取照片或视频内容。迁移不会提交图库写入或删除。</string>
+</dict></plist>

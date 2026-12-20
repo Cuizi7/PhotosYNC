@@ -49,22 +49,47 @@ struct PhotoQuality: Comparable {
     }
 }
 
-// A rendering can rule out a new import. Only originals have an ID for replacement.
-struct PhotoMatch {
-    private(set) var duplicate = false
-    private(set) var lower = [String]()
+// A historical or edited image can explain a skip but never authorize removal.
+struct PhotoReference {
+    let id: String
+    let quality: PhotoQuality
+    var present = true
+    var original = true
+}
 
-    mutating func consider(_ existing: PhotoQuality, original: String?, source: PhotoQuality, score: Float) {
-        if existing >= source && existing.size.covers(source.size, score: score) {
-            duplicate = true
+struct PhotoMatch {
+    private(set) var winner: PhotoReference?
+    private(set) var lower = [String]()
+    var preferred: String?
+    var deferred = false
+
+    mutating func consider(_ candidate: PhotoReference, source: PhotoQuality, score: Float) {
+        let quality = candidate.quality
+        if quality >= source && quality.size.covers(source.size, score: score) {
+            if let winner {
+                if quality != winner.quality {
+                    guard quality > winner.quality else { return }
+                } else if (candidate.id == preferred) != (winner.id == preferred) {
+                    guard candidate.id == preferred else { return }
+                } else if candidate.present != winner.present {
+                    guard candidate.present else { return }
+                } else if candidate.id >= winner.id { return }
+            }
+            self.winner = candidate
             lower.removeAll()
-        } else if let original, source.canReplace(existing, score: score) {
-            lower.append(original)
+        } else if winner == nil && candidate.present && candidate.original && source.canReplace(quality, score: score) {
+            lower.append(candidate.id)
         }
     }
 }
 
-enum OriginalMatch { case identical, missingEvidence, noMatch }
+struct Match {
+    let target: String
+    let reason: SkipReason
+    var matchedID: String?
+}
+
+enum OriginalMatch { case identical(Match), missingEvidence, noMatch }
 
 // Raw values are part of the existing file history and log format.
 enum SkipReason: String {
@@ -78,7 +103,7 @@ enum SkipReason: String {
 
 struct BatchMatcher {
     enum Decision {
-        case skip(SkipReason)
+        case skip(Match)
         case waitForModel
         case waitForOriginal
         case save(replacing: [String])
@@ -101,18 +126,20 @@ struct BatchMatcher {
     }
 
     func decide(_ input: Candidate, original: OriginalMatch, photo: PhotoMatch,
-                modelAvailable: Bool, sameVideo: Bool) -> Decision {
-        if original == .identical { return .skip(.original) }
+                modelAvailable: Bool, sameVideo: String?) -> Decision {
+        if case let .identical(match) = original { return .skip(match) }
         if input.file.kind == .video {
-            if sameVideo { return .skip(.sameVideo) }
-            return original == .missingEvidence ? .waitForOriginal : .save(replacing: [])
+            if let sameVideo { return .skip(Match(target: sameVideo, reason: .sameVideo)) }
+            if case .missingEvidence = original { return .waitForOriginal }
+            return .save(replacing: [])
         }
         if !modelAvailable && (!input.analysis.visualChecked || input.analysis.print != nil) {
             return .waitForModel
         }
         let visual = match(input, library: photo)
-        if visual.duplicate { return .skip(.visual) }
-        return original == .missingEvidence ? .waitForOriginal : .save(replacing: visual.lower)
+        if let winner = visual.winner { return .skip(Match(target: winner.id, reason: .visual)) }
+        if case .missingEvidence = original { return .waitForOriginal }
+        return .save(replacing: visual.lower)
     }
 
     mutating func register(_ target: Asset, from input: Candidate) {
@@ -121,12 +148,12 @@ struct BatchMatcher {
     }
 
     private func match(_ input: Candidate, library: PhotoMatch) -> PhotoMatch {
-        guard !library.duplicate, let fp = input.analysis.print else { return library }
+        guard let fp = input.analysis.print else { return library }
         let source = PhotoQuality(fp, bytes: input.file.byteCount)
         var result = library
         for photo in saved {
-            result.consider(photo.quality, original: photo.id, source: source, score: Matching.similarity(fp, photo.print))
-            if result.duplicate { break }
+            result.consider(PhotoReference(id: photo.id, quality: photo.quality), source: source,
+                            score: Matching.similarity(fp, photo.print))
         }
         return result
     }

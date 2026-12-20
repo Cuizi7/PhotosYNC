@@ -187,6 +187,7 @@ struct LivePhotoVerification {
             do {
                 if try await !eligible(item, replacedEdits: replacedEdits) { result.protected.insert(item.id) }
             } catch is StaleAsset {
+                index.changes.deferDecision()
                 result.unavailable.insert(item.id)
             } catch is CancellationError { throw CancellationError() }
             catch let error as LibraryUnavailable { throw error }
@@ -251,6 +252,7 @@ struct LivePhotoVerification {
                 }
                 candidates.append(item)
             } catch is StaleAsset {
+                index.changes.deferDecision()
                 record.revisions[item.id] = nil
             } catch is CancellationError { throw CancellationError() }
             catch let error as LibraryUnavailable { throw error }

@@ -7,23 +7,20 @@ enum EditedInput {
     static let skipReason = SkipReason.edited.rawValue
 }
 
-// An edited output can explain a skip, but never owns a source or an original pairing.
+// An edited output identifies a matching object, never an original pairing.
 final class EditedOutputs {
-    private let library: PhotoLibrary
-    private let check: () throws -> Void
+    private unowned let index: LibraryIndex
+    private var library: PhotoLibrary { index.library }
     private var videos = [Int?: [Asset]]()
     private var lives = [String?: [Asset]]()
 
-    init(library: PhotoLibrary, check: @escaping () throws -> Void) {
-        self.library = library
-        self.check = check
-    }
+    init(index: LibraryIndex) { self.index = index }
 
     // Index only after the catalog pass has inspected the edited stills. Missing
     // lengths and pairing identifiers remain candidates, never proof of a match.
     func index(_ catalog: [Asset], store: Store) throws {
         for asset in catalog where asset.inUserLibrary && asset.edited && asset.parts.contains(.edit) {
-            try check()
+            try index.check()
             if asset.kind == .video {
                 let edit = try store.cached(asset.key, part: .edit, version: asset.revision)
                 let size = asset.ambiguousEdit == .edit ? nil : asset.resourceSizes[.edit] ?? edit.content?.byteCount
@@ -49,11 +46,11 @@ final class EditedOutputs {
         return lives[identity]?.contains(where: accepts) == true || lives[nil]?.contains(where: accepts) == true
     }
 
-    func matches(_ input: EditedInput, read: (Asset, Part) async throws -> ContentID) async throws -> Bool {
+    func target(_ input: EditedInput, read: (Asset, Part) async throws -> ContentID) async throws -> Asset? {
         switch input {
         case let .live(identity, _, _):
             let candidates = (lives[identity] ?? []) + (lives[nil] ?? [])
-            return try await match(input, among: candidates, read: read) != nil
+            return try await match(input, among: candidates, read: read)
         case .video(let content):
             let known = videos[content.byteCount] ?? []
             let unknown = videos[nil] ?? []
@@ -69,7 +66,7 @@ final class EditedOutputs {
                     measured.insert(asset.id)
                 }
                 return id
-            } != nil
+            }
         }
     }
 
@@ -77,7 +74,7 @@ final class EditedOutputs {
                read: (Asset, Part) async throws -> ContentID) async throws -> Asset? {
         var failure: Error?
         for asset in candidates where asset.inUserLibrary && asset.edited && asset.parts.contains(.edit) {
-            try check()
+            try index.check()
             let parts: [(Part, ContentID)]
             switch input {
             case .video(let video):
@@ -90,7 +87,10 @@ final class EditedOutputs {
             guard parts.allSatisfy({ part, id in
                 asset.resourceSizes[part].map { $0 == id.byteCount } ?? true
             }) else { continue }
+            var matched = [ContentID]()
             do {
+                if index.presence(of: asset.id) == .unknown { continue }
+                guard !index.changes.isInvalid(asset.id) else { throw StaleAsset() }
                 let observed = UndatedReview([asset], library: library)
                 var matches = true
                 for (part, id) in parts {
@@ -98,20 +98,26 @@ final class EditedOutputs {
                         throw SyncProblem("图库编辑输出有多个同类资源", code: .unverified)
                     }
                     let actual = try await read(asset, part)
-                    try check()
+                    try index.check()
                     if actual != id { matches = false; break }
+                    matched.append(id)
                 }
                 if matches && asset.live {
                     guard try await library.playable(asset) else {
                         throw SyncProblem("等待确认编辑后的实况照片可播放", code: .unverified)
                     }
-                    try check()
+                    try index.check()
                 }
                 guard case .unchanged = try await library.state(of: asset) else { throw StaleAsset() }
                 try observed?.check()
-                try check()
+                try index.check()
                 if matches { return asset }
             } catch let change as StaleAsset {
+                try await index.invalidate(asset)
+                for digest in matched { index.changes.hold(digest) }
+                let related = parts.contains { index.changes.holds($0.1) }
+                if index.presence(of: asset.id) == .unknown && !related { continue }
+                if case let .live(identity, _, _) = input { index.changes.holdPair(identity) }
                 // Another candidate may still prove an exact match.
                 if failure == nil { failure = change }
             } catch {

@@ -139,8 +139,8 @@ final class IndexTests: SyncTestCase {
         let index = LibraryIndex(store, fake, encoder)
         func metadata(_ second: Int64) -> Analysis { Analysis(info: MediaInfo(kind: .video, second: second)) }
         try index.register(returned, analysis: metadata(10), sourceName: file.name)
-        XCTAssertTrue(index.matchesVideo(Candidate(file: file, analysis: metadata(10))))
-        XCTAssertFalse(index.matchesVideo(Candidate(file: file, analysis: metadata(11))))
+        XCTAssertEqual(index.videoTarget(Candidate(file: file, analysis: metadata(10))), returned.id)
+        XCTAssertNil(index.videoTarget(Candidate(file: file, analysis: metadata(11))))
     }
 
     func testOversizeOriginalWaitsForRevisionButBusySpaceRetries() async throws {

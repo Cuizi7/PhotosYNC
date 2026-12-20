@@ -1,5 +1,7 @@
 # 编辑版误导入修复工具
 
+本目录仅归档 v1 工具和[原测试](Tests/EditedCopyRepairTests.swift)。请使用独立的 `v0.5.5` 检出目录及其原有工程运行和验证，勿与新版应用源码混编。该版本的测试入口为 `-only-testing:PhotoSyncTests/EditedCopyRepairTests`。以下说明仅适用于该版本。
+
 只用于已核对的 129 组副本。运行环境为制作清单的那台 macOS 27 Mac、同一系统照片图库和同一套 PhotosYNC 记录。工具不扫描备份目录，不修改磁盘来源，不清空“最近删除”。它不会随应用启动或随版本分发。
 
 ## 先看清单

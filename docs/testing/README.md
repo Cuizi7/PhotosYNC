@@ -16,7 +16,8 @@ Test 动作只运行非宿主 XCTest。读取[固定图片](../../Tests/Fixtures
 
 - 组件测试通过接口给出输入，核对返回结果、错误和外部副作用。改变目录遍历顺序、批次大小、内部队列或缓存布局时，用例应保持有效。
 - 同步测试用 [SyncTestCase](../../Tests/SyncTests/FixtureDirectory.swift) 准备隔离来源和 [FakeLibrary](../../Tests/SyncTests/FakeLibrary.swift)。通过同步进度、实际读写请求、图库内容和重启后的结果验收。只有会影响下载、重导或误删的外部调用才检查次数。
-- `RecoveryTests` 使用[固定的 0.4.0 数据格式](../../Tests/Fixtures/LegacySync-v1.sql)和[旧分析记录](../../Tests/Fixtures/LegacyAnalysis-v1.sql)、[未决删除](../../Tests/Fixtures/LegacyRemoval-v1.sql)、[混合清理未决记录](../../Tests/Fixtures/LegacyMixedRemoval-v1.sql)验证升级。`CrashRecoveryTests` 在独立子进程写入时模拟中断。升级样本保持原格式，不随当前库定义重写。
+- [LibraryChangeTests](../../Tests/SyncTests/LibraryChangeTests.swift) 在取得清单后模拟编辑和删除。检查进度、错误、关联及实际新增，覆盖视频按需核对、实况配对、改名副本和稳定候选替补。另由 `MigrationFileTests` 验证尚有暂缓项时不能通过完整核验。
+- `RecoveryTests`、`RelationshipStoreTests` 和 `RelationshipTests` 验证当前格式的回执、两端存在性、历史判重及清理转移。`MigrationTests` 与 `MigrationFileTests` 使用[合成旧库](../../Tests/Fixtures/LegacySync-v1.sql)验证转换、WAL、未决阻断、模拟新增和独立切换。对已移除的实况另查两份回执和缺失的原件指纹，防止把来源副本当成图库原件。
 - `ScaleTests` 用 100,000 条合成资产检查复用和增量读取，并报告耗时。`MediaTests` 用测试包中预编译的 SSCD 模型验证 33 组实际判重结果。
 - `PresentationTests` 只对演示环境离屏绘制，在 `work/Rendered/` 生成菜单、设置和清理清单的浅深色图片。
 - 测试构建完成后可单独执行 60 秒空闲测量。CPU 时间包含 XCTest 进程开销。
@@ -28,11 +29,15 @@ PHOTOSYNC_MEASURE_IDLE=1 xcrun xctest -XCTest PhotoSyncTests.ControllerTests/tes
 
 ### 编辑输出回归
 
-运行 `ExactContentTests`、`LivePhotoTests`、`RecoveryTests`、`IndexTests` 和 `ScaleTests`。确认跨扩展名视频、配对标识变化、跨来源拆分与纯图库补齐均核对同版资源。不同 MOV、分属两个目标的资源和冲突不能产生整组编辑命中。重启或切换根目录后检查实际写入和历史，保留项消失后可按普通规则导入。无来源和原件命中的轮次不额外读取编辑视频。
+运行 `ExactContentTests`、`LivePhotoTests`、`RecoveryTests`、`IndexTests` 和 `ScaleTests`。确认跨扩展名视频、配对标识变化、跨来源拆分与纯图库补齐均核对同版资源。不同 MOV、分属两个目标的资源和冲突不能产生整组编辑命中。重启或切换根目录后检查实际写入和历史，已关联保留项消失时仍能阻止同一副本重导，撤销编辑后按当前内容重核。无来源和原件命中的轮次不额外读取编辑视频。
 
-### 一次性修复的隔离验证
+### 迁移的专项验收
 
-`EditedCopyRepairTests` 使用 [独立工具](../../Tools/EditedCopyRepair/README.md) 的无图库写入部分，覆盖数据库事务、备份、暂停与个人信息保护、清单变动、回执丢失、拒绝、部分移除和重启后只补结算。XCTest 不编入命令入口或实际删除实现。只编译 Swift 源文件也可以检查入口的链接，不要运行清理脚本做测试。
+按[迁移工具说明](../../Tools/Migrate/README.md)分别验证数据库离线转换、清单核对与完整媒体预演。旧版编辑副本的一次性修复仅保留在[归档工具](../../Tools/EditedCopyRepair/README.md)，不再编入当前测试目标。
+
+完整预演还要覆盖无关通知、真实版本变化、同名视频与编辑实况的关系恢复、无效来源和不可读来源的区别。用合成库完成切换后，删除模拟图库目标并改名重扫，确认不重导。复核时改变无版本目标的原件，即使视觉仍相同也必须重新核对。
+
+常规测试不得使用生产数据。仅在已授权的专项验收中，使用 SQLite 在线备份取得独立副本，校验输入摘要，按路径和版本对账回执、关系和未决状态。对副本只做离线或清单核验，禁止按副本中的路径扫描真实媒体。切换测试使用合成库。真实 Photos 测试另建来源、数据库和测试回执，只清理当批经 ID、原件及保护状态核实的项目。
 
 ### 无人值守同步回归
 

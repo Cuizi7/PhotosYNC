@@ -16,7 +16,7 @@ struct SourceAnalyzer {
     // Only the caller of a completed read may publish results to the store.
     func analyze(_ file: SourceFile) async throws -> Candidate {
         let prior = try store.cached(file.fileKey, part: .original, version: file.stamp)
-        // A legacy empty print doesn't establish the original source format.
+        // Only a decoded image or an identified format can clear source filtering.
         let needInfo = prior.info == nil || (file.kind == .photo && prior.info?.imageType == nil &&
             !(prior.visualReady && prior.previous != nil))
         let needPrint = file.kind == .photo && !prior.visualReady && prior.limitedAt < budget

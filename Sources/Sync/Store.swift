@@ -35,7 +35,7 @@ final class Store: @unchecked Sendable {
         }
     }
 
-    enum Access { case normal, readOnly, maintenance }
+    enum Access { case normal, readOnly }
 
     init(at url: URL, access: Access = .normal, onClose: @escaping () -> Void = {}) throws {
         self.onClose = onClose
@@ -44,8 +44,16 @@ final class Store: @unchecked Sendable {
         var connection: OpaquePointer?
         let flags: Int32
         switch access {
-        case .normal: flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
-        case .maintenance: flags = SQLITE_OPEN_READWRITE
+        case .normal:
+            if FileManager.default.fileExists(atPath: url.path) {
+                // Even closing a writable SQLite handle can checkpoint another
+                // version's WAL. Identify the database read-only under our lock.
+                do { _ = try Store(at: url, access: .readOnly) }
+                catch { close(fd); throw error }
+                flags = SQLITE_OPEN_READWRITE
+            } else {
+                flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+            }
         case .readOnly: flags = SQLITE_OPEN_READONLY
         }
         guard sqlite3_open_v2(url.path, &connection, flags, nil) == SQLITE_OK, let connection else {
@@ -58,7 +66,15 @@ final class Store: @unchecked Sendable {
         sqlite3_busy_timeout(db, 500)
         var version = 0
         try execute("PRAGMA user_version") { version = $0.int(0) }
-        guard version == 1 || (version == 0 && access == .normal) else { throw StorageError("无法读取数据库版本 \(version)，已保留原文件") }
+        if flags & SQLITE_OPEN_CREATE == 0 {
+            var application = 0
+            try execute("PRAGMA application_id") { application = $0.int(0) }
+            guard version == 2, application == 0x5053594E else {
+                throw StorageError("无法读取数据库版本 \(version)，已保留原文件")
+            }
+        } else if version != 0 {
+            throw StorageError("同步记录已变化，已保留原文件")
+        }
         guard access == .normal else { return }
         try execute("PRAGMA journal_mode=WAL")
         if version == 0 {
@@ -183,41 +199,6 @@ final class Store: @unchecked Sendable {
         }
         let sample = catalog.prefix(16).map(\.id)
         if !sample.isEmpty, Set(sample) != previous { try set(key, sample.joined(separator: "\n")) }
-    }
-
-    func success(_ file: SourceFile) throws -> String? { try receipt(file)?.id }
-
-    func receipt(_ file: SourceFile) throws -> (id: String, stamp: String)? {
-        var receipt: (String, String)?
-        try execute("SELECT successID,successStamp FROM files WHERE sourceID=? AND relativePath=?",
-                    [.text(file.sourceID), .text(file.relativePath)]) {
-            if let id = $0.text(0), let stamp = $0.text(1) { receipt = (id, stamp) }
-        }
-        return receipt
-    }
-
-    func record(_ file: SourceFile, skipped: String) throws {
-        try execute("""
-            INSERT INTO files(sourceID,relativePath,stamp,skipReason) VALUES(?,?,?,?)
-            ON CONFLICT DO UPDATE SET stamp=excluded.stamp,skipReason=excluded.skipReason
-            WHERE stamp!=excluded.stamp OR skipReason IS NOT excluded.skipReason
-            """, [.text(file.sourceID), .text(file.relativePath), .text(file.stamp), .text(skipped)])
-    }
-
-    // Import history survives reindexing. The v1 database also stores verified
-    // content and direct replacement relationships in the analysis table.
-    func forEachImport(_ body: (String, String, String) throws -> Void) throws {
-        try execute("SELECT sourceID,relativePath,successStamp,successID FROM files WHERE successID IS NOT NULL") { row in
-            let path = URL(fileURLWithPath: row.text(0)!, isDirectory: true).appendingPathComponent(row.text(1)!).path
-            try body(path, row.text(2)!, row.text(3)!)
-        }
-    }
-
-    func confirmContent(_ path: String, version: String) throws {
-        try execute("""
-            UPDATE analysis SET rule='confirmed-sha256-v1' WHERE key=? AND revision=?
-            AND representation='original' AND kind='content' AND rule='sha256-v1'
-            """, [.text(path), .text(version)])
     }
 
     func saveUpgrade(_ upgrade: PhotoUpgrade, target: String) throws {

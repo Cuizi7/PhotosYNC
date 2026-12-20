@@ -127,17 +127,17 @@ final class LivePhotoTests: SyncTestCase {
         try await restart()
 
         let rescan = await scan()
-        XCTAssertEqual(rescan.decisions["已移除的实况照片"], 2)
+        XCTAssertEqual(rescan.previous, 2)
         XCTAssertEqual(rescan.targets, 0)
         XCTAssertTrue(rescan.cleanup.isEmpty)
         XCTAssertTrue(rescan.issues.isEmpty)
         try await restart()
-        XCTAssertEqual(try store.pair(identity)?.status, .deleted)
+        XCTAssertEqual(try store.links().map(\.target), [target, target])
         let previousRoot = await scan([child])
         XCTAssertEqual(previousRoot.previous, 2)
         fake.items[target] = saved
         let restored = await scan()
-        XCTAssertEqual(restored.decisions["原件内容相同"], 2)
+        XCTAssertEqual(restored.previous, 2)
         XCTAssertTrue(restored.issues.isEmpty)
         XCTAssertTrue(restored.cleanup.isEmpty)
         XCTAssertEqual(fake.physicalWrites, 1)
@@ -150,6 +150,18 @@ final class LivePhotoTests: SyncTestCase {
         fake.items[id]?.files[.edit] = out.photo
         fake.items[id]?.files[.editMotion] = out.movie
         return out
+    }
+
+    func testMatchingEditDisappearsBeforePlaybackCompletes() async throws {
+        _ = try editedLive()
+        _ = try disk.secondPair(in: "a")
+        fake.onPlayback = { [weak fake] in fake?.items["old"] = nil }
+        let result = await scan()
+        XCTAssertEqual(result.phase, .partial)
+        XCTAssertTrue(result.issues.isEmpty)
+        XCTAssertEqual(result.skipped, 0)
+        XCTAssertTrue(try store.links().isEmpty)
+        XCTAssertTrue(fake.writes.isEmpty)
     }
 
     func testEditedLiveWithNewPairIdentifier() async throws {

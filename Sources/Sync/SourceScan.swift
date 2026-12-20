@@ -1,6 +1,7 @@
 import Foundation
 
 struct FolderBatch {
+    var observations = [String: String]()
     var discovered = 0
     var processed = 0
     var skipped = 0
@@ -139,6 +140,7 @@ final class SourceScan {
         for _ in 0..<8 {
             try check()
             guard let file = files.popFirst() else { break }
+            batch.observations[file.fileKey] = file.stamp
             batch.discovered += 1
             if let success = try store.receipt(file) {
                 batch.processed += 1

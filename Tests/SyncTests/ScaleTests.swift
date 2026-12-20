@@ -41,7 +41,7 @@ final class ScaleTests: SyncTestCase {
             let query = Date()
             let batch = [last, edited, plain, printAt(3), printAt(1, size: 101)]
                 .map { Candidate(file: file, analysis: Analysis(info: info, print: $0)) }
-            XCTAssertEqual(index.photoMatches(batch).map(\.duplicate), [true, true, true, false, false])
+            XCTAssertEqual(index.photoMatches(batch).map { $0.winner != nil }, [true, true, true, false, false])
             XCTAssertEqual(fake.reads.count, 0)
             print("100k seed \(start.timeIntervalSince(cold))s, warm \(query.timeIntervalSince(start))s, query \(Date().timeIntervalSince(query))s")
         }

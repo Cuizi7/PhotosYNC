@@ -4,7 +4,7 @@ import AppKit
 import Photos
 
 final class RecoveryTests: SyncTestCase {
-    func testEditedSkipDoesNotClaimOwnership() async throws {
+    func testMissingEditedPairStaysLinkedWhileRevertedVideoIsRechecked() async throws {
         let child = SourceFolder(try disk.directory("a/backup"))
         try store.setSources([child])
         let edit = try disk.secondPair(in: "render")
@@ -26,19 +26,18 @@ final class RecoveryTests: SyncTestCase {
         try store.setSources([source])
         try await restart()
         let parent = await scan()
-        XCTAssertEqual(parent.previous, 0)
+        XCTAssertEqual(parent.previous, 1)
         XCTAssertEqual(parent.targets, 0)
         XCTAssertEqual(parent.decisions["与图库编辑版内容相同"], 3)
-        XCTAssertEqual(parent.decisions["原件内容相同"], 1)
         fake.items["keeper"] = nil
         fake.items["video"]?.asset.edited = false
         fake.items["video"]?.asset.revision = "2"
         fake.items["video"]?.files[.edit] = nil
         try await restart()
         let unmapped = await scan()
-        XCTAssertEqual(unmapped.targets, 2)
-        XCTAssertEqual(unmapped.imported, 3)
-        XCTAssertEqual(unmapped.decisions["原件内容相同"], 1)
+        XCTAssertEqual(unmapped.targets, 1)
+        XCTAssertEqual(unmapped.imported, 1)
+        XCTAssertEqual(fake.writes.last, ["renamed.mov"])
         XCTAssertEqual(fake.writes.filter { $0 == ["independent.mov"] }.count, 1)
     }
 
@@ -49,6 +48,7 @@ final class RecoveryTests: SyncTestCase {
         XCTAssertEqual(rejected.issues.map(\.diagnosticKey), ["videoRejected/3302"])
         XCTAssertEqual(rejected.phase, .partial)
         XCTAssertNil(rejected.pending)
+        XCTAssertTrue(try store.links().isEmpty)
         try await restart()
 
         fake.result = nil
@@ -169,6 +169,7 @@ final class RecoveryTests: SyncTestCase {
         let lost = await scan()
         XCTAssertEqual(lost.pending, .create)
         XCTAssertEqual(lost.imported, 0)
+        XCTAssertTrue(try store.links().isEmpty)
         let id = try XCTUnwrap(fake.lastPlaceholder)
         try await restart()
         fake.result = nil
@@ -181,6 +182,9 @@ final class RecoveryTests: SyncTestCase {
         fake.add("paired.jpg", id: id, paired: "paired.mov")
         let found = await scan()
         XCTAssertEqual(found.recovered, 2)
+        let links = try store.links()
+        XCTAssertEqual(Set(links.map(\.role)), [.still, .motion])
+        XCTAssertTrue(links.allSatisfy { $0.target == id && $0.basis == .imported })
         XCTAssertEqual(found.imported, 0)
         XCTAssertEqual(found.targets, 0)
         let next = await scan()
@@ -302,12 +306,16 @@ final class RecoveryTests: SyncTestCase {
         fake.didStart = { for await _ in gate.stream {} }
         let timeout = await scan(timeout: .milliseconds(100))
         XCTAssertEqual(timeout.pending, .create)
+        XCTAssertTrue(try store.links().isEmpty)
         XCTAssertEqual(timeout.headline, "等待 Photos 确认")
         let blocked = await scan()
         XCTAssertEqual(blocked.pending, .create)
         XCTAssertEqual(fake.physicalWrites, 1)
         gate.continuation.finish()
         try await restart()
+        let receipt = try XCTUnwrap(store.links().first)
+        XCTAssertEqual(receipt.target, fake.lastPlaceholder)
+        XCTAssertNil(receipt.content)
         let settled = await scan()
         XCTAssertEqual(settled.phase, .complete)
         XCTAssertEqual(settled.sources.first?.previous, 1)
@@ -330,17 +338,32 @@ final class RecoveryTests: SyncTestCase {
         XCTAssertEqual(fake.physicalWrites, 1)
     }
 
-    func testLegacyRemovalRequiresReviewEvenWhenSourceAvailabilityChanges() async throws {
-        let db = disk.root.appendingPathComponent("v1.sqlite")
-        try SQLiteFixture(db).loadV1("Removal")
-        let legacy = try Store(at: db)
+    private func pendingRemoval(mixed: Bool = false) async throws {
+        let keeper = Asset(id: "kept", name: "paired.jpg", kind: .photo, revision: "1", live: true)
+        let old = Asset(id: "old", name: "paired.mov", kind: .video, revision: "1")
+        let pair = PairRecord(identity: "pair", target: keeper.id, members: [old.id], audio: true, status: .verify,
+                              candidateIDs: [old.id])
+        var groups = [CleanupGroup(target: keeper, old: [old], evidence: .live(pair, natives: [keeper]))]
+        if mixed {
+            let winner = Asset(id: "winner", name: "new.jpg", kind: .photo, revision: "1")
+            let victim = Asset(id: "victim", name: "old.jpg", kind: .photo, revision: "1")
+            let content = try Resource(Fixtures.original("plain.jpg")).contentID()
+            let upgrade = PhotoUpgrade(winner: content, old: [victim.id: content])
+            groups.append(CleanupGroup(target: winner, old: [victim], evidence: .photo(upgrade, details: [:])))
+        }
+        try store.begin(.removals(groups.map(Intent.Removal.init)))
+        try await restart()
+    }
+
+    func testPendingRemovalRequiresReviewEvenWhenSourceAvailabilityChanges() async throws {
+        try await pendingRemoval()
         fake.add("paired.jpg", id: "kept", paired: "paired.mov")
         let folder = SourceFolder(disk.root.appendingPathComponent("offline"))
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.id) }
         for pass in 0...2 {
             if pass == 1 { try disk.put("offline/new.jpg") }
             if pass == 2 { try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: folder.id) }
-            let result = await SyncRound(store: legacy, library: fake, encoder: encoder).run(sources: [folder])
+            let result = await SyncRound(store: store, library: fake, encoder: encoder).run(sources: [folder])
             let snapshot = ProgressSnapshot(result)
             XCTAssertEqual(snapshot.sourceStatus(folder.id) != nil, pass != 1)
             XCTAssertEqual(result.issues.isEmpty, pass != 2)
@@ -354,12 +377,10 @@ final class RecoveryTests: SyncTestCase {
     }
 
     func testPendingRemovalReportsEachRecoveredSourceBeforeTheNextProbeFinishes() async throws {
-        let db = disk.root.appendingPathComponent("pending.sqlite")
-        try SQLiteFixture(db).loadV1("Removal")
-        let legacy = try Store(at: db)
+        try await pendingRemoval()
         let previous = Set([source.id, other.id])
         var sawPartialRecovery = false
-        let result = await SyncRound(store: legacy, library: fake, encoder: encoder).run(sources: [source, other]) {
+        let result = await SyncRound(store: store, library: fake, encoder: encoder).run(sources: [source, other]) {
             guard $0.pending == .removal else { return }
             let snapshot = ProgressSnapshot($0, offline: previous)
             if snapshot.offlineRoots.count == 1 { sawPartialRecovery = true }
@@ -372,13 +393,10 @@ final class RecoveryTests: SyncTestCase {
         XCTAssertTrue(fake.writes.isEmpty)
     }
 
-    func testUnconfirmedMixedRemovalFromAnEarlierBuildStopsAllWrites() async throws {
-        let db = disk.root.appendingPathComponent("mixed.sqlite")
-        try SQLiteFixture(db).loadV1("MixedRemoval")
+    func testUnconfirmedMixedRemovalStopsAllWritesAfterRestart() async throws {
+        try await pendingRemoval(mixed: true)
         try disk.put("a/new.jpg")
-        let legacy = try Store(at: db)
-        try legacy.setSources([source])
-        let state = await SyncRound(store: legacy, library: fake, encoder: encoder).run(sources: [source])
+        let state = await SyncRound(store: store, library: fake, encoder: encoder).run(sources: [source])
         XCTAssertEqual(state.pending, .removal)
         XCTAssertEqual(state.headline, "等待 Photos 确认")
         XCTAssertTrue(fake.writes.isEmpty)
@@ -389,21 +407,21 @@ final class RecoveryTests: SyncTestCase {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: Fixtures.original("plain.jpg"))))
         try XCTUnwrap(bitmap.tiffRepresentation).write(to: photo)
         let movie = try disk.put("a/old.mov", "paired.mov")
-        let db = disk.root.appendingPathComponent("v1.sqlite")
-        try SQLiteFixture(db).loadV1("Analysis", files: [
-            "photo": SourceFile(folder: source, url: photo, kind: .photo),
-            "movie": SourceFile(folder: source, url: movie, kind: .video)
-        ])
-        let legacy = try Store(at: db)
-        try legacy.setSources([source])
+        let image = try SourceFile(folder: source, url: photo, kind: .photo)
+        let motion = try SourceFile(folder: source, url: movie, kind: .video)
+        try store.saveInfo(MediaInfo(kind: .photo), key: image.fileKey, part: .original, version: image.stamp)
+        try store.savePrint(nil, key: image.fileKey, part: .original, version: image.stamp)
+        try store.save(PairRecord(identity: "11111111-2222-3333-4444-555555555555", target: "native",
+                                  members: [], audio: true, status: .verify, covered: [motion.fileKey: motion.stamp]))
+        try await restart()
         fake.add("paired.jpg", id: "native", paired: "paired.mov")
         let changed = try disk.put("library/new.mov", "paired.mov")
         try (Data(contentsOf: changed) + Data([0])).write(to: changed)
         fake.items["native"]?.files[.motion] = changed
         fake.items["native"]?.asset.revision = "new"
         // The new target is seen before the source becomes available.
-        _ = await SyncRound(store: legacy, library: fake, encoder: encoder).run(sources: [])
-        let result = await SyncRound(store: legacy, library: fake, encoder: encoder).run(sources: [source])
+        _ = await SyncRound(store: store, library: fake, encoder: encoder).run(sources: [])
+        let result = await SyncRound(store: store, library: fake, encoder: encoder).run(sources: [source])
         XCTAssertEqual(result.discovered, 1)
         XCTAssertEqual(result.conflicts, 1)
         XCTAssertTrue(result.cleanup.isEmpty)
